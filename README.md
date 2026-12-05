@@ -2,9 +2,24 @@
 
 FixFlow is a private chat assistant for your uploads and selected Gmail, Google Drive, GitHub and Slack content. Connect apps once, choose the resources chat can read, then ask questions in the main prompt box. The assistant chooses relevant searches and reads automatically and returns answers with inspectable source quotations. Follow-ups continue the conversation; there is no workflow configuration or run button.
 
-The previous OKF/concept, legacy embedding and local inference stages remain removed. Existing conversations and saved findings remain readable. The evidence stage supports PostgreSQL lexical search and hybrid search with free local `nomic-embed-text` embeddings served by Ollama (no API key); it does not revive the historical chunk/vector runtime. See [evidence/vector setup](backend/README.md) and [assistant tools and limits](docs/workspace-agents.md).
+![Python](https://img.shields.io/badge/Python-FastAPI-009688?logo=fastapi&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-Clerk-000000?logo=nextdotjs)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?logo=postgresql&logoColor=white)
+![Ollama](https://img.shields.io/badge/Embeddings-Ollama-111827)
 
-See [the module and data-flow audit](docs/product-reset.md), [the file inventory](docs/project-file-inventory.md), and [the parsing contract](docs/ingestion-pipeline.md).
+## Highlights
+
+- **Connectors:** native OAuth for Gmail, Google Drive, GitHub and Slack. You choose exactly which labels, folders, repositories or channels chat may read.
+- **Parsing pipeline:** durable PostgreSQL job queue, document inspection, optional OCR, quality checks and structure-aware passages.
+- **Retrieval:** PostgreSQL lexical search plus hybrid RRF search with free local `nomic-embed-text` embeddings served by Ollama (no API key).
+- **Answers:** a bounded tool-calling loop on Groq or xAI models that cites quotations from the sources it consulted.
+- **Evaluation:** a golden-set RAG evaluation with 42 labelled questions; [results below](#rag-evaluation-golden-set).
+- **Security:** Clerk authentication, per-owner access checks, source permissions and an optional two-replica backend behind Nginx.
+
+**Tech stack:** Python · FastAPI · SQLAlchemy/Alembic · PostgreSQL + pgvector · Ollama · Groq / xAI · Next.js · TypeScript · Clerk · Docker Compose
+
+Evidence and vector setup: [backend/README.md](backend/README.md).
+
 
 ## Architecture
 
@@ -38,14 +53,14 @@ Account ownership, connector permissions/leases, raw uploads, persistent parsing
 
 Use **Ask your workspace** on the home page. Enter a question and press Enter or Send. Shift+Enter adds a newline. Authorized app selections and parsed uploads are included automatically; there is no per-message project or app switch. Open **Conversation History** to resume a chat, or **New chat** to start another. Questions and consulted source excerpts are sent to xAI. Selected resources, bounded search pages and last verified permissions determine coverage; an answer is not proof that every account item was reviewed.
 
-Set backend-only `GROK__PROVIDER=groq`, `GROK__API_KEY` (free key from console.groq.com) and `GROK__MODEL=qwen/qwen3.8-27b`, or `GROK__PROVIDER=xai` with a funded xAI key and model. Missing keys and provider denials produce an explicit failure without an alternate provider; free-tier token-per-minute limits (HTTP 429) pause the run and resume it within the run deadline. Embeddings use local Ollama (`EMBEDDINGS__URL`, `EMBEDDINGS__MODEL=nomic-embed-text`); `npm run dev:local` starts a project Ollama on 127.0.0.1:11435. The [prompt and security policy](docs/agent-security.md) retains versioned instructions, credential-egress checks, continuous tool/output validation and PostgreSQL quotas. Clerk handles sign-in and credential lockout.
+Set backend-only `GROK__PROVIDER=groq`, `GROK__API_KEY` (free key from console.groq.com) and `GROK__MODEL=qwen/qwen3.8-27b`, or `GROK__PROVIDER=xai` with a funded xAI key and model. Missing keys and provider denials produce an explicit failure without an alternate provider; free-tier token-per-minute limits (HTTP 429) pause the run and resume it within the run deadline. Embeddings use local Ollama (`EMBEDDINGS__URL`, `EMBEDDINGS__MODEL=nomic-embed-text`); `npm run dev:local` starts a project Ollama on 127.0.0.1:11435. The prompt and security policy retains versioned instructions, credential-egress checks, continuous tool/output validation and PostgreSQL quotas. Clerk handles sign-in and credential lockout.
 
 New chat messages have no email action authority. Existing run/action APIs and historical email receipts remain compatible; previously prepared emails require their exact stored approval. Drive/GitHub file requests use private version-bound downloads. Durable assistant work continues internally across restarts so closing a tab does not discard a question. PostgreSQL stores chats; the browser is not their database. The model receives at most eight previous turns; the UI reopens the most recent twenty. Existing source parsing, optional lexical/hybrid indexes and historical saved records remain available.
 
 ### Connect and manually verify your apps
 
 1. Start the configured local stack with `npm run dev:local`, then open `http://localhost:3000` and sign in.
-2. Open **Connected Apps**. Expand **OAuth connection setup** on a card to see its exact callback URL, requested scopes and missing backend settings. Register that callback in the provider's developer console. Google needs the Gmail/Drive APIs and consent/test users; GitHub needs a read-only GitHub App installation; Slack needs user OAuth read scopes. [Provider setup](docs/connectors.md) lists the native requirements.
+2. Open **Connected Apps**. Expand **OAuth connection setup** on a card to see its exact callback URL, requested scopes and missing backend settings. Register that callback in the provider's developer console. Google needs the Gmail/Drive APIs and consent/test users; GitHub needs a read-only GitHub App installation; Slack needs user OAuth read scopes. Provider setup lists the native requirements.
 3. Connect the app, approve the provider consent, then **Configure resources**. Save the labels, folders/files, repositories or channels that chat can read. Saving starts durable synchronization automatically. Empty selections grant chat no account content. **Reconnect** refreshes authorization; **Check connection** tests native access.
 4. Check **Knowledge Sources** for parsed snapshots. Ask a question about selected data in chat, open the cited sources, then ask a follow-up. Native reads can fetch selected resources while background synchronization continues. Slack limits may delay large histories.
 5. For a repeatable check, upload a small note containing a distinctive fact, wait for **Parsed**, ask about that fact and inspect the quotation. A disconnected or unselected app must not contribute fresh evidence.
@@ -249,7 +264,7 @@ myenev/bin/python -m pytest
 myenev/bin/alembic check
 ```
 
-Without `TEST_DATABASE_URL`, database integration tests skip. Those tests reset only the supplied disposable database. Provider HTTP is mocked in connector tests; live OAuth consent, external event delivery, and live Clerk sign-in require separate verification. See [runtime readiness](docs/runtime-readiness.md) and [connector setup](docs/connectors.md).
+Without `TEST_DATABASE_URL`, database integration tests skip. Those tests reset only the supplied disposable database. Provider HTTP is mocked in connector tests; live OAuth consent, external event delivery, and live Clerk sign-in require separate verification. See runtime readiness and connector setup.
 
 For the complete frontend/backend/security evaluation, install Playwright separately from the application dependencies, provide its absolute package directory as `FIXFLOW_BROWSER_TOOLS` and a disposable PostgreSQL `TEST_DATABASE_URL` ending in `_test`, then run:
 
@@ -257,7 +272,7 @@ For the complete frontend/backend/security evaluation, install Playwright separa
 myenev/bin/python scripts/evaluate.py
 ```
 
-The evaluator saves command results, JUnit, dependency audits, secret scans, browser screenshots/traces and real-stack database proof in `.local/evaluation/report.html`. It builds the application and uses test ports 4173, 3012 and 8012; it does not start or stop the normal application services. The root production-build gate rewrites `.next`, so run the complete evaluator before starting the normal production frontend. External Clerk identities are simulated only in the isolated browser build. See [the security evaluation and reproduction steps](docs/security-evaluation-2026-10-17.md) for the tested boundaries, findings and remaining limitations.
+The evaluator saves command results, JUnit, dependency audits, secret scans, browser screenshots/traces and real-stack database proof in `.local/evaluation/report.html`. It builds the application and uses test ports 4173, 3012 and 8012; it does not start or stop the normal application services. The root production-build gate rewrites `.next`, so run the complete evaluator before starting the normal production frontend. External Clerk identities are simulated only in the isolated browser build. See the security evaluation and reproduction steps for the tested boundaries, findings and remaining limitations.
 
 This runner checks software behavior and security. Its mocked provider/model responses do not measure live answer quality. Before evaluating the LLM, manually verify a real cited answer from each app you intend to use, a follow-up, history restoration and exclusion after removing access. Model credits, consent, resource selections and parsed data must work first.
 
