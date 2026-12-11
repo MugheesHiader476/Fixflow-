@@ -7,29 +7,50 @@ x-backend-image: &backend-image
     dockerfile: Dockerfile.backend
 
 x-backend-environment: &backend-environment
+  # Every backend setting, with the same defaults as .env.example (enforced by backend/tests/test_config_parity.py).
   FIXFLOW_API_TOKEN: ${FIXFLOW_API_TOKEN:?Set FIXFLOW_API_TOKEN in .env}
   POSTGRES_HOST: db
   POSTGRES_PORT: "5432"
   POSTGRES_DB: ${POSTGRES_DB:-fixflow}
   POSTGRES_USER: ${POSTGRES_USER:-fixflow}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+  INGESTION_WORKERS: ${INGESTION_WORKERS:-2}
   FIXFLOW_DATA_DIR: /app/data
   FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:3000}
   MAX_EXTRACTED_CHARS: ${MAX_EXTRACTED_CHARS:-5000000}
+  PIPELINE: ${PIPELINE:-{}}
+  PIPELINE__OCR_ENABLED: ${PIPELINE__OCR_ENABLED:-true}
+  PIPELINE__OCR_LANGUAGE: ${PIPELINE__OCR_LANGUAGE:-eng}
+  PIPELINE__PARSER_TIMEOUT_SECONDS: ${PIPELINE__PARSER_TIMEOUT_SECONDS:-60}
+  PIPELINE__PROCESSING_TIMEOUT_SECONDS: ${PIPELINE__PROCESSING_TIMEOUT_SECONDS:-180}
+  PIPELINE__PROCESS_MEMORY_MB: ${PIPELINE__PROCESS_MEMORY_MB:-1024}
+  PIPELINE__CACHE_ENABLED: ${PIPELINE__CACHE_ENABLED:-true}
   EVIDENCE__API_KEY: ${EVIDENCE__API_KEY:-}
   EVIDENCE__MODEL: ${EVIDENCE__MODEL:-}
   EVIDENCE__TIMEOUT_SECONDS: ${EVIDENCE__TIMEOUT_SECONDS:-12}
   EVIDENCE__MAX_OUTPUT_TOKENS: ${EVIDENCE__MAX_OUTPUT_TOKENS:-800}
   EVIDENCE__REQUESTS_PER_MINUTE: ${EVIDENCE__REQUESTS_PER_MINUTE:-5}
+  # Always the private `ollama` service; the root .env URL is for native runs.
+  EMBEDDINGS__URL: http://ollama:11434
+  EMBEDDINGS__MODEL: ${EMBEDDINGS__MODEL-nomic-embed-text}
+  EMBEDDINGS__DIMENSIONS: ${EMBEDDINGS__DIMENSIONS:-768}
+  EMBEDDINGS__REVISION: ${EMBEDDINGS__REVISION:-0a109f422b47}
+  EMBEDDINGS__TIMEOUT_SECONDS: ${EMBEDDINGS__TIMEOUT_SECONDS:-60}
+  EMBEDDINGS__REQUESTS_PER_MINUTE: ${EMBEDDINGS__REQUESTS_PER_MINUTE:-120}
+  EMBEDDINGS__MIN_SIMILARITY: ${EMBEDDINGS__MIN_SIMILARITY:-0.6}
+  EMBEDDINGS__AUTO_EMBED: ${EMBEDDINGS__AUTO_EMBED:-true}
+  GROK__PROVIDER: ${GROK__PROVIDER:-groq}
   GROK__API_KEY: ${GROK__API_KEY:-}
-  GROK__MODEL: ${GROK__MODEL:-}
+  GROK__MODEL: ${GROK__MODEL:-qwen/qwen3.8-27b}
   GROK__REASONING_EFFORT: ${GROK__REASONING_EFFORT-low}
   GROK__MAX_STEPS: ${GROK__MAX_STEPS:-12}
-  GROK__TIMEOUT_SECONDS: ${GROK__TIMEOUT_SECONDS:-25}
-  GROK__INPUT_TOKEN_LIMIT: ${GROK__INPUT_TOKEN_LIMIT:-16000}
-  GROK__MAX_OUTPUT_TOKENS: ${GROK__MAX_OUTPUT_TOKENS:-1800}
-  GROK__REQUESTS_PER_MINUTE: ${GROK__REQUESTS_PER_MINUTE:-10}
-  GROK__RUN_TIMEOUT_SECONDS: ${GROK__RUN_TIMEOUT_SECONDS:-600}
+  GROK__TIMEOUT_SECONDS: ${GROK__TIMEOUT_SECONDS:-60}
+  GROK__INPUT_TOKEN_LIMIT: ${GROK__INPUT_TOKEN_LIMIT:-6000}
+  GROK__MAX_OUTPUT_TOKENS: ${GROK__MAX_OUTPUT_TOKENS:-900}
+  GROK__REQUESTS_PER_MINUTE: ${GROK__REQUESTS_PER_MINUTE:-20}
+  GROK__RUN_TIMEOUT_SECONDS: ${GROK__RUN_TIMEOUT_SECONDS:-900}
   SECURITY__READ_REQUESTS_PER_MINUTE: ${SECURITY__READ_REQUESTS_PER_MINUTE:-240}
   SECURITY__WRITE_REQUESTS_PER_MINUTE: ${SECURITY__WRITE_REQUESTS_PER_MINUTE:-60}
   SECURITY__SENSITIVE_REQUESTS_PER_MINUTE: ${SECURITY__SENSITIVE_REQUESTS_PER_MINUTE:-10}
@@ -37,17 +58,6 @@ x-backend-environment: &backend-environment
   SECURITY__AUTH_FAILURES_GLOBAL_PER_MINUTE: ${SECURITY__AUTH_FAILURES_GLOBAL_PER_MINUTE:-300}
   SECURITY__EMAIL_DISPATCHES_PER_HOUR: ${SECURITY__EMAIL_DISPATCHES_PER_HOUR:-30}
   SECURITY__ACTIVE_RUNS_PER_OWNER: ${SECURITY__ACTIVE_RUNS_PER_OWNER:-2}
-  CONNECTORS__GMAIL_SEND_ENABLED: ${CONNECTORS__GMAIL_SEND_ENABLED:-false}
-  GEMINI__API_KEY: ${GEMINI__API_KEY:-}
-  GEMINI__MODEL: ${GEMINI__MODEL:-}
-  GEMINI__DIMENSIONS: ${GEMINI__DIMENSIONS:-768}
-  GEMINI__REVISION: ${GEMINI__REVISION:-gemini-embedding-2}
-  GEMINI__TIMEOUT_SECONDS: ${GEMINI__TIMEOUT_SECONDS:-12}
-  GEMINI__REQUESTS_PER_MINUTE: ${GEMINI__REQUESTS_PER_MINUTE:-5}
-  GEMINI__MIN_SIMILARITY: ${GEMINI__MIN_SIMILARITY:-0.5}
-  PIPELINE: ${PIPELINE:-{}}
-  PIPELINE__OCR_ENABLED: ${PIPELINE__OCR_ENABLED:-true}
-  PIPELINE__PARSER_TIMEOUT_SECONDS: ${PIPELINE__PARSER_TIMEOUT_SECONDS:-60}
   CONNECTORS__PUBLIC_URL: ${CONNECTORS__PUBLIC_URL:-http://localhost:3000}
   CONNECTORS__VAULT_KEY: ${CONNECTORS__VAULT_KEY:-}
   CONNECTORS__VAULT_PREVIOUS_KEYS: ${CONNECTORS__VAULT_PREVIOUS_KEYS:-[]}
@@ -66,6 +76,7 @@ x-backend-environment: &backend-environment
   CONNECTORS__EVENTS_ENABLED: ${CONNECTORS__EVENTS_ENABLED:-false}
   CONNECTORS__GMAIL_PUBSUB_TOPIC: ${CONNECTORS__GMAIL_PUBSUB_TOPIC:-}
   CONNECTORS__GMAIL_PUBSUB_SERVICE_ACCOUNT: ${CONNECTORS__GMAIL_PUBSUB_SERVICE_ACCOUNT:-}
+  CONNECTORS__GMAIL_SEND_ENABLED: ${CONNECTORS__GMAIL_SEND_ENABLED:-false}
   CONNECTORS__POLLING_SECONDS: ${CONNECTORS__POLLING_SECONDS:-300}
   CONNECTORS__RECONCILIATION_SECONDS: ${CONNECTORS__RECONCILIATION_SECONDS:-86400}
   CONNECTORS__ACL_TTL_SECONDS: ${CONNECTORS__ACL_TTL_SECONDS:-3600}
@@ -104,6 +115,42 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # Free local embeddings for hybrid search (CPU only; no published port, private to the compose network).
+  ollama:
+    image: ollama/ollama:0.34.2
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_KEEP_ALIVE: 10m
+    volumes:
+      - fixflow_ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+
+  # One-shot: pull nomic-embed-text into the volume (a no-op once present) and verify the pinned weights digest.
+  ollama-init:
+    image: ollama/ollama:0.34.2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        ollama pull nomic-embed-text >/dev/null || exit 1;
+        ollama list | grep -Eq "^nomic-embed-text(:latest)?[[:space:]]+$${EMBEDDINGS__REVISION}" ||
+        { echo "nomic-embed-text weights do not match EMBEDDINGS__REVISION=$${EMBEDDINGS__REVISION}" >&2; exit 1; }
+    environment:
+      OLLAMA_HOST: ollama:11434
+      EMBEDDINGS__REVISION: ${EMBEDDINGS__REVISION:-0a109f422b47}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+
   backend:
     <<: *backend-image
     environment: *backend-environment
@@ -113,6 +160,10 @@ services:
       - "127.0.0.1:8000:8000"
     depends_on:
       migrate:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+      ollama-init:
         condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
@@ -195,3 +246,4 @@ volumes:
   fixflow_postgres:
   fixflow_uploads:
   fixflow_gateway:
+  fixflow_ollama:
