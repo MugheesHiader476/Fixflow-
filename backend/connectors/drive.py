@@ -104,12 +104,13 @@ class GoogleDriveConnector(OAuthConnector):
                 Resource(id="drive:" + string(d["id"]), name=string(d["name"]), kind="shared_drive")
                 for d in records(result.get("drives", []))
             ]
-            next_state = (
-                {"phase": "drives", "token": result["nextPageToken"]}
-                if result.get("nextPageToken")
-                else {"phase": "files"}
-            )
-            return ResourcePage(resources=refs, next_cursor=json.dumps(next_state))
+            if result.get("nextPageToken"):
+                next_state = {"phase": "drives", "token": result["nextPageToken"]}
+                return ResourcePage(resources=refs, next_cursor=json.dumps(next_state))
+            if refs:
+                return ResourcePage(resources=refs, next_cursor=json.dumps({"phase": "files"}))
+            # Without shared drives an empty first page reads as "no access"; list My Drive files at once.
+            params.pop("pageToken", None)
         params.update(
             q="trashed=false",
             fields=f"nextPageToken,files({FILE_FIELDS})",

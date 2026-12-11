@@ -164,8 +164,8 @@ async def test_drive_pagination_and_structure_preserving_export(isolated: Connec
     connector = GoogleDriveConnector(
         isolated, account("google_drive"), ProviderHttp(isolated, httpx.MockTransport(respond))
     )
-    shared = await connector.list_resources()
-    first = await connector.list_resources(shared.next_cursor)
+    # No shared drives: the first page already lists My Drive files instead of an empty page.
+    first = await connector.list_resources()
     second = await connector.list_resources(first.next_cursor)
     assert [r.id for r in first.resources + second.resources] == ["file:doc1", "file:doc2"]
     selection = Selection(resource_ids=["folder:root"])
@@ -181,6 +181,24 @@ async def test_drive_pagination_and_structure_preserving_export(isolated: Connec
     assert envelope.permissions.provider_permissions[0]["role"] == "reader"
     assert envelope.updated_at_remote and envelope.metadata["original_mime_type"] == mime
     assert all(request.method == "GET" for request in requests)
+
+
+async def test_drive_lists_shared_drives_before_files(isolated: ConnectorConfig) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/drives"):
+            return httpx.Response(200, json={"drives": [{"id": "team", "name": "Team"}]})
+        if request.url.path.endswith("/files"):
+            assert "pageToken" not in request.url.params
+            return httpx.Response(200, json={"files": [drive_file("doc1")]})
+        raise AssertionError(request.url.path)
+
+    connector = GoogleDriveConnector(
+        isolated, account("google_drive"), ProviderHttp(isolated, httpx.MockTransport(respond))
+    )
+    shared = await connector.list_resources()
+    files = await connector.list_resources(shared.next_cursor)
+    assert [r.id for r in shared.resources] == ["drive:team"]
+    assert [r.id for r in files.resources] == ["file:doc1"] and files.next_cursor is None
 
 
 async def test_gmail_history_expiry_and_attachment_identity(isolated: ConnectorConfig) -> None:
