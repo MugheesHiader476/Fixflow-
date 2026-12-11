@@ -26,10 +26,13 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.engine import make_url
 
 from backend.config import get_settings
+from backend.connectors.core import ConnectorError
 from backend.db.models import (
     AgentRun,
     ConnectorAccount,
@@ -397,10 +400,15 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     selected = [q for q in QUESTIONS if q.split == split][: limit or None]
     rows = []
     for question in selected:
-        async with get_session_factory()() as db:
-            db.info["owner_id"] = OWNER
-            run = await create(db, RunRequest(question=question.question))
-            identifier = run.id
+        while True:
+            try:
+                async with get_session_factory()() as db:
+                    db.info["owner_id"] = OWNER
+                    run = await create(db, RunRequest(question=question.question))
+                    identifier = run.id
+                break
+            except ConnectorError as error:  # run quota (GROK__REQUESTS_PER_MINUTE): wait, never skip
+                await asyncio.sleep(max(1, error.retry_after or 60))
         started = time.perf_counter()
         status = "queued"
         final = None
@@ -465,6 +473,35 @@ def mean(rows: list[dict[str, object]], key: str) -> float | None:
     return round(statistics.mean(values), 1) if values else None
 
 
+def placeholder_connector_settings() -> None:
+    """The golden accounts hold placeholder credentials that are never decrypted (snapshot search is local),
+    but the worker re-authorizes each account by building its provider adapter, which needs server settings.
+    Fill only unset values, in this process only; a live provider tool fails at the vault, before any request."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    for name, value in {
+        "CONNECTORS__GOOGLE_CLIENT_ID": "golden-eval-google",
+        "CONNECTORS__GOOGLE_CLIENT_SECRET": "golden-eval-google",
+        "CONNECTORS__SLACK_CLIENT_ID": "golden-eval-slack",
+        "CONNECTORS__SLACK_CLIENT_SECRET": "golden-eval-slack",
+        "CONNECTORS__GITHUB_CLIENT_ID": "golden-eval-github",
+        "CONNECTORS__GITHUB_CLIENT_SECRET": "golden-eval-github",
+        "CONNECTORS__GITHUB_APP_ID": "1",
+        "CONNECTORS__GITHUB_PRIVATE_KEY": private_key.decode(),
+        "CONNECTORS__PUBLIC_URL": "https://localhost:3000",
+    }.items():
+        if not get_settings_value(name):
+            os.environ[name] = value
+    get_settings.cache_clear()
+
+
+def get_settings_value(name: str) -> object:
+    section, _, field = name.lower().partition("__")
+    value = getattr(getattr(get_settings(), section), field)
+    return value if not hasattr(value, "get_secret_value") else value.get_secret_value()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["retrieval", "score", "e2e"])
@@ -479,6 +516,8 @@ def main() -> None:
     os.environ.setdefault("EMBEDDINGS__AUTO_EMBED", "false")
     os.environ.setdefault("EVAL_EMBEDDINGS_URL", os.environ.get("EMBEDDINGS__URL") or "http://127.0.0.1:11435")
     get_settings.cache_clear()
+    if args.mode == "e2e":
+        placeholder_connector_settings()
 
     async def runner() -> None:
         try:
