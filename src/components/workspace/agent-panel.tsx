@@ -4,12 +4,20 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowUp, MessageSquare, Plus, Plug, Square, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { checkBackendHealth } from "@/lib/api";
 import { chatMessage, chatThread, sendChatMessage, stopChatMessage, type ChatMessage } from "@/lib/chat";
 import { listConnectors } from "@/lib/connectors";
 import { useResource } from "@/lib/use-resource";
 import { ChatAnswer } from "./chat-answer";
 
 const NAMES = { gmail: "Gmail", google_drive: "Drive", github: "GitHub", slack: "Slack" };
+const PROVIDERS = { groq: "Groq", xai: "xAI" };
+
+function ProviderNotice() {
+  const health = useResource(checkBackendHealth);
+  const provider = health.data?.chat_provider;
+  return <p className="ff-composer-help">Relevant selected app content is searched automatically. Questions and consulted content are sent to {provider ? PROVIDERS[provider] : "the configured chat provider"}. Check cited sources for important decisions.</p>;
+}
 
 function ChatSources() {
   const apps = useResource(listConnectors);
@@ -141,7 +149,7 @@ export function AgentPanel({ initialMessageId = null, onMessageChange }: {
         })}><Square size={14} /></button> : <button type="submit" className="ff-composer-submit" aria-label="Send message" disabled={disabled || !question.trim()}><ArrowUp size={20} /></button>}
       </div>
     </form>
-    <p className="ff-composer-help">Relevant selected app content is searched automatically. Questions and consulted content are sent to xAI. Check cited sources for important decisions.</p>
+    <ProviderNotice />
     <Link href="/history" className="ff-chat-history-link">Your conversations →</Link>
   </section>;
 }
