@@ -83,7 +83,6 @@ async def test_partial_ingestion_rolls_back_then_retries(
         raise RuntimeError("sensitive-driver-error")
 
     monkeypatch.setattr(ingestion, "persist_result", failed_persistence)
-    monkeypatch.setattr(get_settings(), "ingestion_batch_size", 1)
     with pytest.raises(ingestion.IngestionError):
         await ingestion.ingest_source(source_id)
     detail = (await client.get(f"/api/sources/{source_id}")).json()

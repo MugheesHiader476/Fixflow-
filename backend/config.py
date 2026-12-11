@@ -34,7 +34,6 @@ class Settings(BaseSettings):
     fixflow_data_dir: Path = ROOT / "doc"
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=5, ge=0, le=50)
-    ingestion_batch_size: int = Field(default=100, ge=1, le=500)
     ingestion_workers: int = Field(default=2, ge=1, le=8)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
     connectors: ConnectorConfig = Field(default_factory=ConnectorConfig)
