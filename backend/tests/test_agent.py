@@ -1262,12 +1262,14 @@ async def test_groq_daily_quota_fails_immediately_with_clear_message(
     world.groq_failures = [
         httpx.Response(
             429,
+            headers={"retry-after": "2695"},
             json={"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached on tokens per day (TPD)"}},
         )
     ]
     world.plan = [("finish", {"answer": "Never reached."})]
     result = await complete(client, await start(client, include_connections=False))
     assert result.status == "failed" and "daily free-tier quota" in str(result.error)
+    assert "Try again in about 45 minutes" in str(result.error)
     assert len(world.groq_bodies) == 1
 
 

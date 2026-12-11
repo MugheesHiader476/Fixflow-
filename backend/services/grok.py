@@ -201,7 +201,7 @@ async def groq_output(
                 )
             if response.status_code == 429 and daily_quota(body):
                 # Waiting minutes per step would only stall the run past its deadline.
-                raise DailyQuotaExceeded
+                raise DailyQuotaExceeded(retry_seconds(response.headers.get("retry-after")))
             response.raise_for_status()
         break
     payload = record(json.loads(body))
@@ -241,6 +241,19 @@ def tool_use_failed(body: bytes) -> bool:
 
 class DailyQuotaExceeded(RuntimeError):
     """The provider's per-day token or request quota is used up (e.g. Groq free tier: 200K tokens/day)."""
+
+    def __init__(self, retry_after: float | None = None) -> None:
+        super().__init__("Daily provider quota exceeded")
+        self.retry_after = retry_after
+
+
+def retry_seconds(value: str | None) -> float | None:
+    """Provider Retry-After in seconds; HTTP dates and nonsense are ignored."""
+    try:
+        seconds = float(value or "")
+    except ValueError:
+        return None
+    return seconds if 0 < seconds < 172_800 else None
 
 
 def daily_quota(body: bytes) -> bool:

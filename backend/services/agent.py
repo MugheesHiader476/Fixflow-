@@ -540,9 +540,14 @@ async def process_step(identifier: UUID) -> None:
             result = {"error": "tool_unavailable", "message": str(error.detail)}
         else:
             failure = "Workflow request could not be completed"
-    except grok.DailyQuotaExceeded:
+    except grok.DailyQuotaExceeded as error:
+        wait = (
+            f"Try again in about {max(1, round(error.retry_after / 60))} minutes"
+            if error.retry_after
+            else "Try again later"
+        )
         failure = (
-            "The chat provider's daily free-tier quota is used up. Try again later (Groq's quota is rolling over "
+            f"The chat provider's daily free-tier quota is used up. {wait} (Groq's quota is rolling over "
             "24 hours) or upgrade the provider plan."
         )
     except httpx.HTTPStatusError as error:
