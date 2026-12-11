@@ -144,10 +144,13 @@ class EvidenceEmbedding(Base):
     profile: Mapped[str] = mapped_column(String(200), primary_key=True)
     input_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     embedding: Mapped[list[float]] = mapped_column(Vector(768))
-    model: Mapped[str] = mapped_column(String(100), default="gemini-embedding-2", server_default="gemini-embedding-2")
+    model: Mapped[str] = mapped_column(String(100), default="nomic-embed-text", server_default="nomic-embed-text")
+    # Trusted only when the worker records the served Ollama weights digest; never defaulted to a real digest.
     revision: Mapped[str] = mapped_column(String(80), default="legacy-unverified", server_default="legacy-unverified")
     dimensions: Mapped[int] = mapped_column(Integer, default=768, server_default="768")
-    input_format_version: Mapped[str] = mapped_column(String(40), default="search-v1", server_default="search-v1")
+    input_format_version: Mapped[str] = mapped_column(
+        String(40), default="nomic-search-v1", server_default="nomic-search-v1"
+    )
 
 
 class PassageEmbedding(Base):
