@@ -428,7 +428,8 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
             await asyncio.sleep(min(30.0, max(0.2, wait)))
         answer = final.answer if final else None
         text = compact(" ".join([answer.answer, *(c.text for c in answer.claims)])) if answer else ""
-        abstained = answer is not None and (not answer.claims or not question.gold)
+        # Abstaining means answering without any factual claim; a claim on an unanswerable question is a miss.
+        abstained = answer is not None and not answer.claims
         correct = (
             all(compact(fact) in text for fact in question.answer)
             if question.gold
@@ -455,6 +456,7 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
         "questions": len(rows),
         "completed_rate": round(len(finished) / len(rows), 3) if rows else 0,
         "accuracy": round(sum(bool(r["correct"]) for r in rows) / len(rows), 3) if rows else 0,
+        "abstention_rate": abstention_rate(rows),
         "mean_input_tokens": mean(finished, "input_tokens"),
         "mean_output_tokens": mean(finished, "output_tokens"),
         "mean_steps": mean(rows, "steps"),
@@ -466,6 +468,14 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     (out / name).write_text(json.dumps(summary, indent=2, default=str))
     print({k: v for k, v in summary.items() if k != "rows"})
     print("Saved", out / name)
+
+
+def abstention_rate(rows: list[dict[str, object]]) -> float | None:
+    """Share of unanswerable questions answered without claims."""
+    unanswerable = [r for r in rows if r["abstained_when_unanswerable"] is not None]
+    if not unanswerable:
+        return None
+    return round(sum(bool(r["abstained_when_unanswerable"]) for r in unanswerable) / len(unanswerable), 3)
 
 
 def mean(rows: list[dict[str, object]], key: str) -> float | None:
