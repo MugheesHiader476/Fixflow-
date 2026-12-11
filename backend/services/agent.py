@@ -45,6 +45,7 @@ from backend.services.workspace_tools import (
     Context,
     ReadSource,
     authorize,
+    check_references,
     connection,
     ensure_mutable,
     material,
@@ -371,6 +372,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
             "invalid_arguments", f"Tool arguments do not match the {name} schema; check: {', '.join(fields)}"
         ) from error
     validate_disclosure(args.model_dump(mode="json"), configured_secrets())
+    await check_references(ctx, name, args)
     if call.get("waiting_source_id"):
         return await read_canonical(
             ctx,
@@ -538,9 +540,14 @@ async def process_step(identifier: UUID) -> None:
             result = {"error": "tool_unavailable", "message": str(error.detail)}
         else:
             failure = "Workflow request could not be completed"
-    except grok.DailyQuotaExceeded:
+    except grok.DailyQuotaExceeded as error:
+        wait = (
+            f"Try again in about {max(1, round(error.retry_after / 60))} minutes"
+            if error.retry_after
+            else "Try again later"
+        )
         failure = (
-            "The chat provider's daily free-tier quota is used up. Try again later (Groq's quota is rolling over "
+            f"The chat provider's daily free-tier quota is used up. {wait} (Groq's quota is rolling over "
             "24 hours) or upgrade the provider plan."
         )
     except httpx.HTTPStatusError as error:

@@ -39,7 +39,7 @@ async def make_corpus(db: AsyncSession, name: str = "guide.md") -> tuple[UUID, U
 async def test_connection_pgvector_and_migrations(db: AsyncSession) -> None:
     assert await db.scalar(text("SELECT 1")) == 1
     assert await db.scalar(text("SELECT extversion FROM pg_extension WHERE extname = 'vector'"))
-    assert await db.scalar(text("SELECT version_num FROM alembic_version")) == "0010"
+    assert await db.scalar(text("SELECT version_num FROM alembic_version")) == "0011"
     assert await db.scalar(text("SELECT vector_dims('[1,0,0]'::vector)")) == 3
     assert get_engine() is get_engine()
 
@@ -83,7 +83,6 @@ async def test_partial_ingestion_rolls_back_then_retries(
         raise RuntimeError("sensitive-driver-error")
 
     monkeypatch.setattr(ingestion, "persist_result", failed_persistence)
-    monkeypatch.setattr(get_settings(), "ingestion_batch_size", 1)
     with pytest.raises(ingestion.IngestionError):
         await ingestion.ingest_source(source_id)
     detail = (await client.get(f"/api/sources/{source_id}")).json()

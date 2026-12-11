@@ -46,6 +46,7 @@ async def database_readiness(owner: str | None = None) -> dict[str, object]:
         "evidence_semantic": "configured" if settings.embeddings.configured else "not_configured",
         "ocr": "available" if ocr_available(settings.pipeline) else "not_configured",
         "workspace_agent": "configured" if settings.grok.configured else "not_configured",
+        "chat_provider": settings.grok.provider,
         "evidence_generation": "configured"
         if settings.evidence.api_key and settings.evidence.model
         else "not_configured",

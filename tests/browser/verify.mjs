@@ -17,7 +17,7 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 1000
 const page = await context.newPage();
 page.on("pageerror", (error) => report.errors.push(error.message));
 const health = { status: "ok", service: "fixflow-api", api: "ok", database: "connected", pgvector: "available",
-  schema: "ready", revision: "0010", expected_revision: "0010", sources: 1, documents: 1, chunks: 0,
+  schema: "ready", revision: "0011", expected_revision: "0011", sources: 1, documents: 1, chunks: 0,
   embedded_chunks: 0, pending_sources: 0, failed_sources: 0, embedding_configured: false,
   ai_generation: "removed", answer_service: "removed", retrieval_mode: "removed", processing_mode: "parsing_only",
   workspace_agent: "not_configured", evidence_search: "project_opt_in", evidence_generation: "not_configured",

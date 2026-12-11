@@ -6,7 +6,10 @@ pipeline, indexes and embeds it with the configured local model, and scores the 
 chat uses (`workspace_tools.snapshots` → model-facing `model_output`).
 
   python -m scripts.rag_eval retrieval --out .local/rag-eval
+  python -m scripts.rag_eval score --out .local/rag-eval [--config '{"hybrid": false}']
   python -m scripts.rag_eval e2e --out .local/rag-eval --split test [--config '{"target": 450}']
+
+`score` and `e2e` start from the shipped settings (PRODUCTION); --config overrides individual fields.
 """
 
 from __future__ import annotations
@@ -23,10 +26,13 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.engine import make_url
 
 from backend.config import get_settings
+from backend.connectors.core import ConnectorError
 from backend.db.models import (
     AgentRun,
     ConnectorAccount,
@@ -43,7 +49,7 @@ from backend.processing.passages import tokens
 from backend.repositories import evidence as evidence_repository
 from backend.repositories.parsed import parsed_source
 from backend.schemas.agent import RunRequest, SearchSnapshots
-from backend.schemas.evidence import IndexRequest
+from backend.schemas.evidence import EmbeddingConfig, IndexRequest
 from backend.services import embeddings, workspace_tools
 from backend.services.agent import create, model_output, process_step, view
 from backend.services.ingestion import ingest_source
@@ -357,6 +363,35 @@ async def retrieval(out: Path, chunk: str | None = None) -> None:
     print("Saved", out / "retrieval.json")
 
 
+# What chat ships with: passages.py sizes, workspace_tools snapshot budget, EmbeddingConfig cutoff.
+PRODUCTION = Config(
+    target=passages_module.TARGET_TOKENS,
+    soft_max=passages_module.SOFT_MAX_TOKENS,
+    overlap=passages_module.LONG_PROSE_OVERLAP,
+    max_passages=workspace_tools.SNAPSHOT_MAX_PASSAGES,
+    context_tokens=workspace_tools.SNAPSHOT_CONTEXT_TOKENS,
+    candidate_limit=workspace_tools.SNAPSHOT_CANDIDATE_LIMIT,
+    hybrid=True,
+    min_similarity=EmbeddingConfig().min_similarity,
+)
+
+
+async def score(out: Path, config: Config) -> None:
+    """One configuration (default: production) on both splits; free and local."""
+    identifiers = await load()
+    report = await evaluate(config, identifiers, rebuild=True)
+    out.mkdir(parents=True, exist_ok=True)
+    name = f"score-{config.label().replace('/', '_').replace(' ', '_').replace('@', '_')}.json"
+    (out / name).write_text(json.dumps(report, indent=2, default=str))
+    for split in ("dev", "test"):
+        for style in ("keywords", "question"):
+            part = cast(dict[str, dict[str, object]], report[style])[split]
+            print(f"{split:4} {style:8} {config.label():58} hit={part['hit_rate']} mrr={part['mrr']} "
+                  f"p95_tok={part['p95_evidence_tokens']} by_cat={part['by_category']}")
+    print("misses", report["misses"])
+    print("Saved", out / name)
+
+
 async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     """Real chat runs through the worker loop (Groq). Bounded: one question at a time, sequential."""
     identifiers = await load()
@@ -365,10 +400,15 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     selected = [q for q in QUESTIONS if q.split == split][: limit or None]
     rows = []
     for question in selected:
-        async with get_session_factory()() as db:
-            db.info["owner_id"] = OWNER
-            run = await create(db, RunRequest(question=question.question))
-            identifier = run.id
+        while True:
+            try:
+                async with get_session_factory()() as db:
+                    db.info["owner_id"] = OWNER
+                    run = await create(db, RunRequest(question=question.question))
+                    identifier = run.id
+                break
+            except ConnectorError as error:  # run quota (GROK__REQUESTS_PER_MINUTE): wait, never skip
+                await asyncio.sleep(max(1, error.retry_after or 60))
         started = time.perf_counter()
         status = "queued"
         final = None
@@ -388,7 +428,8 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
             await asyncio.sleep(min(30.0, max(0.2, wait)))
         answer = final.answer if final else None
         text = compact(" ".join([answer.answer, *(c.text for c in answer.claims)])) if answer else ""
-        abstained = answer is not None and (not answer.claims or not question.gold)
+        # Abstaining means answering without any factual claim; a claim on an unanswerable question is a miss.
+        abstained = answer is not None and not answer.claims
         correct = (
             all(compact(fact) in text for fact in question.answer)
             if question.gold
@@ -415,6 +456,7 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
         "questions": len(rows),
         "completed_rate": round(len(finished) / len(rows), 3) if rows else 0,
         "accuracy": round(sum(bool(r["correct"]) for r in rows) / len(rows), 3) if rows else 0,
+        "abstention_rate": abstention_rate(rows),
         "mean_input_tokens": mean(finished, "input_tokens"),
         "mean_output_tokens": mean(finished, "output_tokens"),
         "mean_steps": mean(rows, "steps"),
@@ -428,17 +470,54 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     print("Saved", out / name)
 
 
+def abstention_rate(rows: list[dict[str, object]]) -> float | None:
+    """Share of unanswerable questions answered without claims."""
+    unanswerable = [r for r in rows if r["abstained_when_unanswerable"] is not None]
+    if not unanswerable:
+        return None
+    return round(sum(bool(r["abstained_when_unanswerable"]) for r in unanswerable) / len(unanswerable), 3)
+
+
 def mean(rows: list[dict[str, object]], key: str) -> float | None:
     values = [float(cast(float, row[key])) for row in rows if row.get(key) is not None]
     return round(statistics.mean(values), 1) if values else None
 
 
+def placeholder_connector_settings() -> None:
+    """The golden accounts hold placeholder credentials that are never decrypted (snapshot search is local),
+    but the worker re-authorizes each account by building its provider adapter, which needs server settings.
+    Fill only unset values, in this process only; a live provider tool fails at the vault, before any request."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    for name, value in {
+        "CONNECTORS__GOOGLE_CLIENT_ID": "golden-eval-google",
+        "CONNECTORS__GOOGLE_CLIENT_SECRET": "golden-eval-google",
+        "CONNECTORS__SLACK_CLIENT_ID": "golden-eval-slack",
+        "CONNECTORS__SLACK_CLIENT_SECRET": "golden-eval-slack",
+        "CONNECTORS__GITHUB_CLIENT_ID": "golden-eval-github",
+        "CONNECTORS__GITHUB_CLIENT_SECRET": "golden-eval-github",
+        "CONNECTORS__GITHUB_APP_ID": "1",
+        "CONNECTORS__GITHUB_PRIVATE_KEY": private_key.decode(),
+        "CONNECTORS__PUBLIC_URL": "https://localhost:3000",
+    }.items():
+        if not get_settings_value(name):
+            os.environ[name] = value
+    get_settings.cache_clear()
+
+
+def get_settings_value(name: str) -> object:
+    section, _, field = name.lower().partition("__")
+    value = getattr(getattr(get_settings(), section), field)
+    return value if not hasattr(value, "get_secret_value") else value.get_secret_value()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["retrieval", "e2e"])
+    parser.add_argument("mode", choices=["retrieval", "score", "e2e"])
     parser.add_argument("--out", type=Path, default=Path(".local/rag-eval"))
     parser.add_argument("--split", choices=["dev", "test"], default="test")
-    parser.add_argument("--config", default="{}", help="JSON overrides for Config (e2e)")
+    parser.add_argument("--config", default="{}", help="JSON overrides of the production Config (score, e2e)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--chunk", default=None, help="Resume retrieval at stage 2: target,soft_max,overlap")
     args = parser.parse_args()
@@ -447,13 +526,18 @@ def main() -> None:
     os.environ.setdefault("EMBEDDINGS__AUTO_EMBED", "false")
     os.environ.setdefault("EVAL_EMBEDDINGS_URL", os.environ.get("EMBEDDINGS__URL") or "http://127.0.0.1:11435")
     get_settings.cache_clear()
+    if args.mode == "e2e":
+        placeholder_connector_settings()
 
     async def runner() -> None:
         try:
+            config = Config(**{**asdict(PRODUCTION), **json.loads(args.config)})
             if args.mode == "retrieval":
                 await retrieval(args.out, args.chunk)
+            elif args.mode == "score":
+                await score(args.out, config)
             else:
-                await e2e(args.out, args.split, Config(**json.loads(args.config)), args.limit)
+                await e2e(args.out, args.split, config, args.limit)
         finally:
             await close_database()
 

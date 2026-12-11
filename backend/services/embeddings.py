@@ -171,7 +171,7 @@ async def process_batch(source_id: UUID, config: EmbeddingConfig | None = None) 
             )
             return
         if not config.configured:
-            job.status, job.error = "failed", "Embedding model and API key are not configured"
+            job.status, job.error = "failed", "Local embeddings are not configured (set EMBEDDINGS__URL/MODEL)"
             return
         request = EvidenceRequest(project=index.project, question="Prepare semantic search", source_ids=[source_id])
         rows = await repository.pending(db, request, config)

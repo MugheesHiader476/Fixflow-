@@ -168,6 +168,44 @@ async def connection(ctx: Context, identifier: UUID) -> tuple[NativeWorkspace, C
     return NativeWorkspace(candidate, selection), account
 
 
+def unknown_reference(field: str) -> ConnectorError:
+    """A model-supplied id outside this workflow's scope; returned to the model, never a cancellation."""
+    return ConnectorError(
+        "unknown_reference",
+        f"{field} is not part of this workflow's workspace; copy an id exactly from the scope or earlier results",
+    )
+
+
+# Reads of an unknown id disclose nothing, so the model may correct them. Actions such as draft_email keep
+# stopping the workflow on an unscoped account: that id may come from injected instructions.
+READ_ONLY_TOOLS = frozenset({"search_provider", "read_resource", "read_source", "github_status"})
+
+
+async def check_references(ctx: Context, name: str, args: object) -> None:
+    """Reject mistyped or invented ids before a read-only tool reaches provider or source data."""
+    if name not in READ_ONLY_TOOLS:
+        return
+    account_id = getattr(args, "account_id", None)
+    if account_id is not None and str(account_id) not in {string(item["id"]) for item in ctx.accounts()}:
+        raise unknown_reference("account_id")
+    if isinstance(args, ReadSource):
+        allowed = [UUID(string(item["id"])) for item in ctx.accounts()]
+        async with get_session_factory()() as db:
+            known = await db.scalar(
+                select(KnowledgeSource.id).where(
+                    KnowledgeSource.id == args.source_id,
+                    KnowledgeSource.owner_id == ctx.owner,
+                    accessible_source(current_time=True),
+                    or_(
+                        KnowledgeSource.connector_account_id.is_(None),
+                        KnowledgeSource.connector_account_id.in_(allowed),
+                    ),
+                )
+            )
+        if known is None:
+            raise unknown_reference("source_id")
+
+
 async def authorize(ctx: Context, *, native: bool = False) -> None:
     for captured in ctx.accounts():
         await connection(ctx, UUID(string(captured["id"])))

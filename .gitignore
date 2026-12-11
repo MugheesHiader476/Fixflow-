@@ -62,6 +62,18 @@ next-env.d.ts
 # Keep Markdown documentation local, except README files (any capitalization).
 *.[Mm][Dd]
 ![Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]
+# Project audit/handover reports and committed docs are tracked.
+!/AUDIT.md
+!/COMPLETION_REPORT.md
+!/docs/
+!/docs/**/*.md
 
 # Markdown parser fixtures are required by the regression tests.
 !/backend/tests/fixtures/pipeline/*.md
+
+# Browser automation snapshots can capture console pages; never commit them.
+/.playwright-mcp/
+
+# Local design/marketing images (kept on disk, not part of the application).
+/.codeviz/
+/artifacts/

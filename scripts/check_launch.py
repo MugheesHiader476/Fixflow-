@@ -3,11 +3,32 @@
 import asyncio
 import json
 
+import httpx
+
 from backend.config import get_settings
 from backend.connectors.registry import configured, missing_configuration
 from backend.db.session import close_database
+from backend.processing.pipeline.runner import ocr_available
 from backend.schemas.connectors import Provider
+from backend.services.local_embeddings import verify_weights
 from backend.services.readiness import database_readiness
+
+
+async def embeddings_status() -> str:
+    """Optional: without it search is lexical-only. Reports reachability and the pinned weights digest."""
+    config = get_settings().embeddings
+    if not config.configured:
+        return "not_configured (lexical search only)"
+    try:
+        async with httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False) as client:
+            await verify_weights(client, config)
+    except httpx.HTTPStatusError:
+        return "model_missing (run: ollama pull nomic-embed-text)"
+    except httpx.HTTPError:
+        return "unreachable (lexical search until Ollama is running)"
+    except ValueError:
+        return "weights_mismatch (EMBEDDINGS__REVISION differs from the served model)"
+    return "ready"
 
 
 async def check() -> dict[str, object]:
@@ -21,6 +42,10 @@ async def check() -> dict[str, object]:
     }
     return {
         "ready": all(checks.values()), "checks": checks,
+        "optional": {
+            "embeddings": await embeddings_status(),
+            "ocr": "available" if ocr_available(settings.pipeline) else "not_available (scanned files fail visibly)",
+        },
         "connectors": {
             provider: {
                 "configured": configured(provider, settings.connectors),

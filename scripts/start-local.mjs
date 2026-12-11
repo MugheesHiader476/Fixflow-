@@ -1,4 +1,4 @@
-/** Start the configured native stack without downloading models or changing application data. */
+/** Start the configured native stack. The only download is a one-time pull of the local embedding model. */
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -55,7 +55,8 @@ async function frontendReady(origin) {
   } catch { return false; }
 }
 
-function start(name, executable, args, environment = nativeEnvironment) {
+// Optional services (local embeddings) never stop the stack: search falls back to lexical without them.
+function start(name, executable, args, environment = nativeEnvironment, { optional = false } = {}) {
   const log = createWriteStream(resolve(output, `${name}.log`), { flags: "a", mode: 0o600 });
   const child = spawn(executable, args, { cwd: root, env: environment, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   children.push(child);
@@ -63,16 +64,65 @@ function start(name, executable, args, environment = nativeEnvironment) {
   child.stderr.pipe(log, { end: false });
   child.on("close", () => log.end());
   child.on("error", () => {
+    if (optional) {
+      console.warn(`Could not start optional ${name} (${executable}); lexical search continues without it.`);
+      return;
+    }
     console.error(`Could not start ${name}. Check .local/runtime/${name}.log.`);
     void stop(1);
   });
   child.on("exit", (code) => {
-    if (!stopping) {
-      console.error(`${name} stopped (${code ?? "signal"}). Check .local/runtime/${name}.log.`);
-      void stop(1);
+    if (stopping) return;
+    if (optional) {
+      console.warn(`Optional ${name} stopped (${code ?? "signal"}); lexical search continues. Check .local/runtime/${name}.log.`);
+      return;
     }
+    console.error(`${name} stopped (${code ?? "signal"}). Check .local/runtime/${name}.log.`);
+    void stop(1);
   });
   console.log(`Starting ${name}; log: .local/runtime/${name}.log`);
+  return child;
+}
+
+async function ensureEmbeddings(url, revision) {
+  const embeddings = new URL(url);
+  if (!(await getJson(`${embeddings.origin}/api/version`))) {
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(embeddings.hostname)) {
+      console.warn("EMBEDDINGS__URL is not reachable; lexical search is used until that Ollama service is available.");
+      return;
+    }
+    const child = start("embeddings", "ollama", ["serve"], {
+      ...nativeEnvironment,
+      OLLAMA_HOST: `${embeddings.hostname}:${embeddings.port || "11434"}`,
+      OLLAMA_MODELS: process.env.OLLAMA_MODELS || resolve(homedir(), ".ollama/models"),
+      OLLAMA_NO_CLOUD: "1",
+    }, { optional: true });
+    try {
+      await waitFor(async () => child.pid !== undefined && child.exitCode === null && Boolean(await getJson(`${embeddings.origin}/api/version`)), "Local embeddings");
+    } catch {
+      console.warn("Local embeddings (Ollama) did not start; install it from https://ollama.com/download. Lexical search works meanwhile.");
+      return;
+    }
+  }
+  const installed = (await getJson(`${embeddings.origin}/api/tags`))?.models ?? [];
+  let model = installed.find((item) => String(item.name).split(":")[0] === "nomic-embed-text");
+  if (!model) {
+    console.log("Pulling nomic-embed-text (about 270 MB, one time) into the project Ollama...");
+    try {
+      const pulled = await fetch(`${embeddings.origin}/api/pull`, {
+        method: "POST", body: JSON.stringify({ model: "nomic-embed-text", stream: false }),
+        signal: AbortSignal.timeout(15 * 60 * 1000), redirect: "error",
+      });
+      if (!pulled.ok) throw new Error(String(pulled.status));
+    } catch {
+      console.warn(`Could not pull nomic-embed-text; run OLLAMA_HOST=${embeddings.host} ollama pull nomic-embed-text. Lexical search works meanwhile.`);
+      return;
+    }
+    model = ((await getJson(`${embeddings.origin}/api/tags`))?.models ?? []).find((item) => String(item.name).split(":")[0] === "nomic-embed-text");
+  }
+  if (model && !String(model.digest).startsWith(revision)) {
+    console.warn("Installed nomic-embed-text weights differ from EMBEDDINGS__REVISION; hybrid search stays off until they match.");
+  }
 }
 
 async function getJson(url) {
@@ -126,6 +176,7 @@ print(json.dumps({
     "public_origin": s.connectors.public_url,
     "local_database": u.query.get("host") == str(Path(".local/postgres").resolve()),
     "embeddings_url": s.embeddings.url if s.embeddings.configured else None,
+    "embeddings_revision": s.embeddings.revision,
 }))
 `));
   process.env.NODE_ENV = development ? "development" : "production";
@@ -162,25 +213,7 @@ async def check():
 asyncio.run(check())
 `));
   if (database.status !== "ok") throw new Error("Database/schema is unavailable. Review configuration and required migrations.");
-  if (configuration.embeddings_url) {
-    // Free local embeddings: reuse a running Ollama, or start a project-scoped one on the configured loopback port.
-    const embeddings = new URL(configuration.embeddings_url);
-    if (!(await getJson(`${embeddings.origin}/api/version`))) {
-      if (!["127.0.0.1", "localhost", "[::1]"].includes(embeddings.hostname)) {
-        throw new Error("EMBEDDINGS__URL is not reachable. Start that Ollama service or unset EMBEDDINGS__URL.");
-      }
-      start("embeddings", "ollama", ["serve"], {
-        ...nativeEnvironment,
-        OLLAMA_HOST: `${embeddings.hostname}:${embeddings.port || "11434"}`,
-        OLLAMA_MODELS: process.env.OLLAMA_MODELS || resolve(homedir(), ".ollama/models"),
-      });
-      await waitFor(async () => Boolean(await getJson(`${embeddings.origin}/api/version`)), "Local embeddings");
-    }
-    const models = await getJson(`${embeddings.origin}/api/tags`);
-    if (!models?.models?.some((model) => String(model.name).startsWith("nomic-embed-text"))) {
-      console.warn(`Embedding model missing: run OLLAMA_HOST=${embeddings.host} ollama pull nomic-embed-text (lexical search works meanwhile).`);
-    }
-  }
+  if (configuration.embeddings_url) await ensureEmbeddings(configuration.embeddings_url, configuration.embeddings_revision);
   const existingBackend = await getJson(`${backend.origin}/health`);
   if (existingBackend?.service !== "fixflow-api" || existingBackend.status !== "ok") {
     start("backend", python, ["-m", "uvicorn", "backend.main:app", "--host", backend.hostname.replace(/^\[|\]$/g, ""),

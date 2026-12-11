@@ -10,7 +10,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Never
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -1262,12 +1262,14 @@ async def test_groq_daily_quota_fails_immediately_with_clear_message(
     world.groq_failures = [
         httpx.Response(
             429,
+            headers={"retry-after": "2695"},
             json={"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached on tokens per day (TPD)"}},
         )
     ]
     world.plan = [("finish", {"answer": "Never reached."})]
     result = await complete(client, await start(client, include_connections=False))
     assert result.status == "failed" and "daily free-tier quota" in str(result.error)
+    assert "Try again in about 45 minutes" in str(result.error)
     assert len(world.groq_bodies) == 1
 
 
@@ -1284,3 +1286,27 @@ async def test_repeated_identical_call_is_not_rerun(client: httpx.AsyncClient, w
         if item.get("type") == "function_call_output"
     ]
     assert outputs[0]["materials"] and outputs[1]["error"] == "repeated_call"
+
+
+async def test_mistyped_ids_are_returned_to_the_model_instead_of_cancelling(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    receipt = await client.post("/api/documents", data={"content": SRS, "value": "Requirements"})
+    await ingest_source(UUID(receipt.json()["id"]))
+    real = str(world.accounts["google_drive"])
+    mistyped = real[:2] + ("c" if real[2] != "c" else "d") + real[3:]
+    world.plan = [
+        ("read_resource", {"account_id": mistyped, "resource_id": "file:srs"}),
+        ("read_source", {"source_id": str(uuid4())}),
+        ("search_snapshots", {"query": "payments integration"}),
+        ("finish", finish_with(SRS)),
+    ]
+    result = await complete(client, await start(client))
+    assert result.status == "completed", result.error
+    outputs = [
+        json.loads(str(item["output"]))
+        for item in records(world.model_calls[-1]["input"])
+        if item.get("type") == "function_call_output"
+    ]
+    assert [output.get("error") for output in outputs[:2]] == ["unknown_reference", "unknown_reference"]
+    assert all(mistyped not in json.dumps(output) for output in outputs[:2])

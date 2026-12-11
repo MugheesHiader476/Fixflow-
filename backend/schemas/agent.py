@@ -25,18 +25,22 @@ def email_address(value: str) -> str:
 
 
 class GrokConfig(Contract):
-    """Chat model for the workspace assistant: xAI Grok (Responses API) or Groq's free tier (Chat Completions)."""
+    """Chat model for the workspace assistant: Groq (Chat Completions, default) or xAI Grok (Responses API).
 
-    provider: Literal["xai", "groq"] = "xai"
+    Defaults fit Groq's free tier for qwen/qwen3.8-27b (measured 2026-12-11: 8,000 tokens/minute, 1,000
+    requests/day): one step sends at most 6,000 input + 900 output tokens. Raise them only on a paid plan.
+    """
+
+    provider: Literal["xai", "groq"] = "groq"
     api_key: SecretStr | None = None
     model: str | None = Field(default=None, max_length=100, pattern=r"^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)?$")
     reasoning_effort: Literal["low", "medium", "high"] | None = "low"
-    timeout_seconds: float = Field(default=25, ge=1, le=60)
+    timeout_seconds: float = Field(default=60, ge=1, le=60)
     max_steps: int = Field(default=12, ge=2, le=20)
-    max_output_tokens: int = Field(default=1800, ge=300, le=4000)
-    input_token_limit: int = Field(default=16000, ge=2000, le=32000)
-    requests_per_minute: int = Field(default=10, ge=1, le=60)
-    run_timeout_seconds: int = Field(default=600, ge=60, le=1800)
+    max_output_tokens: int = Field(default=900, ge=300, le=4000)
+    input_token_limit: int = Field(default=6000, ge=2000, le=32000)
+    requests_per_minute: int = Field(default=20, ge=1, le=60)
+    run_timeout_seconds: int = Field(default=900, ge=60, le=1800)
 
     @field_validator("api_key", "model", "reasoning_effort", mode="before")
     @classmethod
