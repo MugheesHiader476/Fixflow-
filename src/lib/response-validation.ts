@@ -42,6 +42,7 @@ function validHealth(value: unknown): boolean {
     && typeof value.embedding_configured === "boolean"
     && (value.evidence_search === undefined || value.evidence_search === "automatic" || value.evidence_search === "project_opt_in")
     && (value.evidence_generation === undefined || ["configured", "not_configured"].includes(String(value.evidence_generation)))
+    && (value.chat_provider === undefined || ["groq", "xai"].includes(String(value.chat_provider)))
     && (value.workspace_agent === undefined || ["configured", "not_configured"].includes(String(value.workspace_agent)))
     && (value.evidence_semantic === undefined || ["configured", "not_configured"].includes(String(value.evidence_semantic)))
     && (value.ocr === undefined || ["available", "not_configured"].includes(String(value.ocr)))
