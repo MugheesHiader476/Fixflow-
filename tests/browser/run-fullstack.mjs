@@ -25,7 +25,7 @@ Object.assign(env, {
   INTERNAL_API_URL: origins.backend, CONNECTORS__EVENTS_ENABLED: "false",
   CONNECTORS__VAULT_KEY: randomBytes(32).toString("base64url") + "=",
   AUDIT_PROVIDER_TOKEN: "evaluation-private-provider-" + randomBytes(24).toString("hex"),
-  GROK__API_KEY: "", GROK__MODEL: "", EMBEDDINGS__API_KEY: "", EVIDENCE__API_KEY: "",
+  GROK__API_KEY: "", GROK__MODEL: "", EMBEDDINGS__URL: "", EMBEDDINGS__MODEL: "", EVIDENCE__API_KEY: "",
 });
 for (const name of ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITHUB_APP_ID", "GITHUB_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "SLACK_CLIENT_ID", "SLACK_CLIENT_SECRET", "SLACK_SIGNING_SECRET"]) env["CONNECTORS__" + name] = "";
 env.CONNECTORS = JSON.stringify({ public_url: origins.frontend, vault_key: env.CONNECTORS__VAULT_KEY, events_enabled: false });
