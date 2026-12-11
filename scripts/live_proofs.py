@@ -6,6 +6,7 @@ included) for owner A and proves: parsing/OCR, lexical and hybrid retrieval, per
 source and evidence route, deactivation and index removal. Writes .local/proofs/backend.json.
 
   myenev/bin/python -m scripts.live_proofs [--backend http://127.0.0.1:8000]
+  myenev/bin/python -m scripts.live_proofs --embeddings-down   # run while Ollama is stopped
 """
 
 from __future__ import annotations
@@ -72,10 +73,48 @@ def texts(response: httpx.Response) -> str:
     return " ".join(hit["passage"]["content"] for hit in response.json()["passages"])
 
 
+def embeddings_down(base: str) -> int:
+    """With the embedding service unreachable, a hybrid request must still answer lexically and say so."""
+    run = secrets.token_hex(4)
+    api = Api(base, f"user_proof_down_{run}")
+    results: list[dict[str, object]] = []
+    with (FIXTURES / "guide.md").open("rb") as handle:
+        created = api.call("POST", "/documents", data={"kind": "upload"}, files={"file": ("guide.md", handle)})
+    source = str(created.json()["id"]) if created.status_code == 202 else ""
+    parsed = wait_parsed(api, source) if source else {"status": f"http {created.status_code}"}
+    check(results, "upload parses while embeddings are down", parsed["status"] == "parsed", parsed["status"])
+    def fallback(owner: Api, source_id: str, name: str) -> None:
+        response = search(owner, "validate tokens before opening a session", [source_id], "hybrid")
+        body = response.json() if response.status_code == 200 else {}
+        warned = [w for w in body.get("warnings", []) if "lexical search used" in w.lower()]
+        check(results, name,
+              response.status_code == 200 and body.get("retrieval") == "lexical" and bool(warned)
+              and OCR_PHRASE in texts(response),
+              {"http": response.status_code, "retrieval": body.get("retrieval"), "warnings": warned})
+
+    fallback(api, source, "new source (never embedded): hybrid request answers lexically with a warning")
+    earlier = Path(".local/proofs/backend.json")
+    if earlier.exists():
+        # Owner A of the full proof run has embedded sources; now the query embedding itself cannot be made.
+        previous = json.loads(earlier.read_text())
+        owner = Api(base, f"user_proof_a_{previous['run']}")
+        guide = str(previous["uploads"]["guide.md"]["id"])
+        fallback(owner, guide, "embedded source: failed query embedding falls back to lexical with a warning")
+    output = Path(".local/proofs")
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "embeddings-down.json").write_text(json.dumps({"run": run, "results": results}, indent=2))
+    failed = [r["check"] for r in results if not r["passed"]]
+    print(f"{len(results) - len(failed)}/{len(results)} passed; saved .local/proofs/embeddings-down.json")
+    return 1 if failed else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", default="http://127.0.0.1:8000")
+    parser.add_argument("--embeddings-down", action="store_true", help="prove the lexical fallback")
     args = parser.parse_args()
+    if args.embeddings_down:
+        return embeddings_down(args.backend)
     run = secrets.token_hex(4)
     a, b = Api(args.backend, f"user_proof_a_{run}"), Api(args.backend, f"user_proof_b_{run}")
     results: list[dict[str, object]] = []
