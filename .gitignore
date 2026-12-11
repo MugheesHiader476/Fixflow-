@@ -73,3 +73,7 @@ next-env.d.ts
 
 # Browser automation snapshots can capture console pages; never commit them.
 /.playwright-mcp/
+
+# Local design/marketing images (kept on disk, not part of the application).
+/.codeviz/
+/artifacts/
