@@ -6,7 +6,10 @@ pipeline, indexes and embeds it with the configured local model, and scores the 
 chat uses (`workspace_tools.snapshots` → model-facing `model_output`).
 
   python -m scripts.rag_eval retrieval --out .local/rag-eval
+  python -m scripts.rag_eval score --out .local/rag-eval [--config '{"hybrid": false}']
   python -m scripts.rag_eval e2e --out .local/rag-eval --split test [--config '{"target": 450}']
+
+`score` and `e2e` start from the shipped settings (PRODUCTION); --config overrides individual fields.
 """
 
 from __future__ import annotations
@@ -43,7 +46,7 @@ from backend.processing.passages import tokens
 from backend.repositories import evidence as evidence_repository
 from backend.repositories.parsed import parsed_source
 from backend.schemas.agent import RunRequest, SearchSnapshots
-from backend.schemas.evidence import IndexRequest
+from backend.schemas.evidence import EmbeddingConfig, IndexRequest
 from backend.services import embeddings, workspace_tools
 from backend.services.agent import create, model_output, process_step, view
 from backend.services.ingestion import ingest_source
@@ -357,6 +360,35 @@ async def retrieval(out: Path, chunk: str | None = None) -> None:
     print("Saved", out / "retrieval.json")
 
 
+# What chat ships with: passages.py sizes, workspace_tools snapshot budget, EmbeddingConfig cutoff.
+PRODUCTION = Config(
+    target=passages_module.TARGET_TOKENS,
+    soft_max=passages_module.SOFT_MAX_TOKENS,
+    overlap=passages_module.LONG_PROSE_OVERLAP,
+    max_passages=workspace_tools.SNAPSHOT_MAX_PASSAGES,
+    context_tokens=workspace_tools.SNAPSHOT_CONTEXT_TOKENS,
+    candidate_limit=workspace_tools.SNAPSHOT_CANDIDATE_LIMIT,
+    hybrid=True,
+    min_similarity=EmbeddingConfig().min_similarity,
+)
+
+
+async def score(out: Path, config: Config) -> None:
+    """One configuration (default: production) on both splits; free and local."""
+    identifiers = await load()
+    report = await evaluate(config, identifiers, rebuild=True)
+    out.mkdir(parents=True, exist_ok=True)
+    name = f"score-{config.label().replace('/', '_').replace(' ', '_').replace('@', '_')}.json"
+    (out / name).write_text(json.dumps(report, indent=2, default=str))
+    for split in ("dev", "test"):
+        for style in ("keywords", "question"):
+            part = cast(dict[str, dict[str, object]], report[style])[split]
+            print(f"{split:4} {style:8} {config.label():58} hit={part['hit_rate']} mrr={part['mrr']} "
+                  f"p95_tok={part['p95_evidence_tokens']} by_cat={part['by_category']}")
+    print("misses", report["misses"])
+    print("Saved", out / name)
+
+
 async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     """Real chat runs through the worker loop (Groq). Bounded: one question at a time, sequential."""
     identifiers = await load()
@@ -435,10 +467,10 @@ def mean(rows: list[dict[str, object]], key: str) -> float | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["retrieval", "e2e"])
+    parser.add_argument("mode", choices=["retrieval", "score", "e2e"])
     parser.add_argument("--out", type=Path, default=Path(".local/rag-eval"))
     parser.add_argument("--split", choices=["dev", "test"], default="test")
-    parser.add_argument("--config", default="{}", help="JSON overrides for Config (e2e)")
+    parser.add_argument("--config", default="{}", help="JSON overrides of the production Config (score, e2e)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--chunk", default=None, help="Resume retrieval at stage 2: target,soft_max,overlap")
     args = parser.parse_args()
@@ -450,10 +482,13 @@ def main() -> None:
 
     async def runner() -> None:
         try:
+            config = Config(**{**asdict(PRODUCTION), **json.loads(args.config)})
             if args.mode == "retrieval":
                 await retrieval(args.out, args.chunk)
+            elif args.mode == "score":
+                await score(args.out, config)
             else:
-                await e2e(args.out, args.split, Config(**json.loads(args.config)), args.limit)
+                await e2e(args.out, args.split, config, args.limit)
         finally:
             await close_database()
 
