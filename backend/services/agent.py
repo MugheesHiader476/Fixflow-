@@ -45,6 +45,7 @@ from backend.services.workspace_tools import (
     Context,
     ReadSource,
     authorize,
+    check_references,
     connection,
     ensure_mutable,
     material,
@@ -371,6 +372,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
             "invalid_arguments", f"Tool arguments do not match the {name} schema; check: {', '.join(fields)}"
         ) from error
     validate_disclosure(args.model_dump(mode="json"), configured_secrets())
+    await check_references(ctx, name, args)
     if call.get("waiting_source_id"):
         return await read_canonical(
             ctx,
