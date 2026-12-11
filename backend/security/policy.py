@@ -5,7 +5,7 @@ import re
 import unicodedata
 from collections.abc import Iterator
 
-POLICY_VERSION = "workspace-2026-11-13.1"
+POLICY_VERSION = "workspace-2026-12-11.1"
 REDACTED = "[REDACTED_SECRET]"
 
 # Deliberately narrow signatures: ordinary discussion of privacy/security is allowed.
@@ -13,6 +13,9 @@ SECRET = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?"
     r"(?:-----END (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|\Z)"
     r"|\b(?:xai-|sk-(?:proj-)?)[A-Za-z0-9_-]{20,}"
+    r"|\bgsk_[A-Za-z0-9]{20,}"  # Groq
+    r"|\b[rs]k_(?:live|test)_[A-Za-z0-9]{20,}"  # Clerk / Stripe secret and restricted keys
+    r"|\bGOCSPX-[A-Za-z0-9_-]{20,}"  # Google OAuth client secret
     r"|\bAIza[A-Za-z0-9_-]{35}\b"
     r"|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{15,}"

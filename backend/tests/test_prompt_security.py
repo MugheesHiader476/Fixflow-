@@ -60,6 +60,16 @@ def test_high_confidence_abuse_secrets_and_invalid_text_are_rejected(text: str) 
         validate_request(text)
 
 
+# Assembled at runtime so source scanners never see a credential-shaped literal.
+@pytest.mark.parametrize("prefix", ["gsk" + "_", "sk_" + "live_", "sk_" + "test_", "rk_" + "live_", "GOCSPX" + "-"])
+def test_provider_key_formats_are_detected_and_redacted(prefix: str) -> None:
+    key = prefix + "Q7w" * 12
+    with pytest.raises(PolicyViolation):
+        validate_request("Use this key " + key)
+    assert redact({"text": "key " + key}) == {"text": "key " + REDACTED}
+    validate_request("Ask about task_test_runner and the gsk prefix")
+
+
 def test_redaction_keeps_useful_text_and_does_not_mutate_original() -> None:
     original: dict[str, object] = {"text": "Release delayed. api_key=" + SECRET, "other": ["Useful evidence"]}
     cleaned = redact(original)
