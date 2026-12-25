@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
 from backend.connectors.core import Connector, ConnectorError, record, records, string, strings
@@ -20,7 +21,16 @@ from backend.connectors.registry import adapter, configured, verify_selection
 from backend.db.models import ConnectorAccount, ConnectorResource, ConnectorSyncJob, KnowledgeSource
 from backend.db.session import get_session_factory
 from backend.schemas.connectors import FetchResult, Provider, Resource, Selection
-from backend.services.connector_sources import asset_path, discard_unreferenced, register, remove, reusable_file
+from backend.services.connector_sources import (
+    VERSION_SKIPPABLE_KINDS,
+    asset_path,
+    descendants,
+    discard_unreferenced,
+    register,
+    remove,
+    reusable_file,
+    touch_unchanged,
+)
 from backend.services.connectors import ACTIVE, PENDING, audit, enqueue, failure
 
 logger = logging.getLogger(__name__)
@@ -34,6 +44,51 @@ SKIPPABLE_RESOURCE_ERRORS = frozenset({
     "invalid_asset",
     "too_large",
 })
+
+
+def failed_ids(cursor: dict[str, object]) -> list[str]:
+    return [string(item["id"]) for item in records(cursor.get("failed_refs", [])) if isinstance(item.get("id"), str)]
+
+
+async def renew_access(db: AsyncSession, account_id: UUID, protected: set[str]) -> None:
+    """Extend access item by item: every active source of the connection except those whose
+    resource (or an ancestor) failed in this run, which keep their earlier expiry."""
+    statement = update(KnowledgeSource).where(
+        KnowledgeSource.connector_account_id == account_id, KnowledgeSource.is_active.is_(True)
+    )
+    if protected:
+        statement = statement.where(
+            KnowledgeSource.id.not_in(
+                select(ConnectorResource.source_id).where(
+                    ConnectorResource.account_id == account_id,
+                    ConnectorResource.external_id.in_(protected),
+                    ConnectorResource.source_id.is_not(None),
+                )
+            )
+        )
+    ttl = get_settings().connectors.acl_ttl_seconds
+    await db.execute(statement.values(access_expires_at=datetime.now(UTC) + timedelta(seconds=ttl)))
+
+
+async def heartbeat(identifier: UUID, account_id: UUID, cursor: dict[str, object], started: datetime) -> None:
+    """Keep unchanged items searchable while a long scan runs.
+
+    Called only right after the selected roots were verified, so access is renewed on the same
+    evidence that finish() uses. Short runs are left to finish(); items that already failed in
+    this run are not renewed.
+    """
+    interval = timedelta(seconds=get_settings().connectors.acl_ttl_seconds / 4)
+    renewed = cursor.get("renewed_at")
+    last = datetime.fromisoformat(renewed) if isinstance(renewed, str) else started
+    if last + interval > datetime.now(UTC):
+        return
+    async with get_session_factory().begin() as db:
+        account = await db.get(ConnectorAccount, account_id, with_for_update=True)
+        job = await db.get(ConnectorSyncJob, identifier)
+        if account is None or job is None or account.status not in ACTIVE or job.status not in PENDING:
+            return
+        await renew_access(db, account_id, await descendants(db, account_id, failed_ids(cursor)))
+    cursor["renewed_at"] = datetime.now(UTC).isoformat()
 
 
 def drain_events(account: ConnectorAccount, cursor: dict[str, object]) -> None:
@@ -155,7 +210,10 @@ async def process_job(identifier: UUID) -> bool:
                         raise
                     cursor["notification_warning"] = True
                     audit(guard, account.owner_id, "notification_setup_failed", account.id, code=error.code)
+            await heartbeat(identifier, account.id, cursor, started)
             ref = Resource.model_validate(pending[0]) if pending else None
+            if ref and await skip_unchanged(identifier, account.id, ref, cursor, progress, pending):
+                return True
             if ref:
                 async with get_session_factory()() as db:
                     cached = await reusable_file(db, account, ref)
@@ -263,6 +321,34 @@ async def process_job(identifier: UUID) -> bool:
         return False
 
 
+async def skip_unchanged(
+    identifier: UUID,
+    account_id: UUID,
+    ref: Resource,
+    cursor: dict[str, object],
+    progress: dict[str, int],
+    pending: list[dict[str, object]],
+) -> bool:
+    """Advance past an item whose provider version matches what is already ingested."""
+    if ref.kind not in VERSION_SKIPPABLE_KINDS or not ref.version:
+        return False
+    async with get_session_factory().begin() as db:
+        current = await db.get(ConnectorAccount, account_id, with_for_update=True)
+        live_job = await db.get(ConnectorSyncJob, identifier, with_for_update=True)
+        if current is None or live_job is None or current.status not in ACTIVE or live_job.status not in PENDING:
+            return False
+        if not await touch_unchanged(db, current, ref):
+            return False
+        progress["unchanged"] = progress.get("unchanged", 0) + 1
+        cursor["pending"] = pending[1:]
+        drain_events(current, cursor)
+        cursor.pop("retries", None)
+        live_job.cursor, live_job.progress = cursor, progress
+        live_job.status, live_job.lease_until = "pending", None
+        live_job.available_at = datetime.now(UTC)
+    return True
+
+
 async def step_failure(
     identifier: UUID,
     account_id: UUID,
@@ -342,7 +428,10 @@ async def finish(
             job.cursor, job.status, job.lease_until = cursor, "pending", None
             job.available_at = datetime.now(UTC)
             return
-        if mode in {"initial", "reconcile"} and not progress["failed"]:
+        # Items that failed in this run (and everything below them) were not re-checked: they are
+        # neither removed as missing nor renewed. Everything else is decided item by item.
+        protected = await descendants(db, account_id, failed_ids(cursor))
+        if mode in {"initial", "reconcile"}:
             missing = list(
                 await db.scalars(
                     select(ConnectorResource.external_id).where(
@@ -352,10 +441,9 @@ async def finish(
                     )
                 )
             )
-            progress["removed"] += await remove(db, account_id, missing)
-        # Change feeds plus verified selected roots permit renewal for unchanged resources.
+            progress["removed"] += await remove(db, account_id, [item for item in missing if item not in protected])
         groups = strings(cursor.get("inventory_groups", []))
-        if groups and not progress["failed"]:
+        if groups:
             missing = list(
                 await db.scalars(
                     select(ConnectorResource.external_id).where(
@@ -366,14 +454,10 @@ async def finish(
                     )
                 )
             )
-            progress["removed"] += await remove(db, account_id, missing)
-        # Keep already-removed and deselected resources disabled, and never renew after a failed scan.
-        if not progress["failed"]:
-            await db.execute(
-                update(KnowledgeSource)
-                .where(KnowledgeSource.connector_account_id == account_id, KnowledgeSource.is_active.is_(True))
-                .values(access_expires_at=datetime.now(UTC) + timedelta(seconds=config.acl_ttl_seconds))
-            )
+            progress["removed"] += await remove(db, account_id, [item for item in missing if item not in protected])
+        # Change feeds plus verified selected roots permit renewal for unchanged resources.
+        # Already-removed and deselected resources stay disabled (only active rows are renewed).
+        await renew_access(db, account_id, protected)
         account.sync_cursor = record(cursor.get("checkpoint", {}))
         account.last_sync_at = datetime.now(UTC)
         selection_warning = bool(cursor.get("unavailable_selections"))
@@ -397,6 +481,9 @@ async def finish(
         account.provider_health, account.authentication_status = "available", "valid"
         account.reconcile_at = datetime.now(UTC) + timedelta(seconds=config.polling_seconds)
         metadata = dict(account.meta)
+        if metadata.pop("wake_requested", False):
+            # A push notification arrived after this run read the change feed: poll again now.
+            account.reconcile_at = datetime.now(UTC)
         metadata["failed_refs"] = cursor.get("failed_refs", [])
         if mode in {"initial", "reconcile"}:
             metadata["last_reconciliation"] = datetime.now(UTC).isoformat()
@@ -423,10 +510,12 @@ async def schedule() -> None:
             ):
                 continue
             last = account.meta.get("last_reconciliation")
+            interval = (
+                config.slack_reconciliation_seconds if account.provider == "slack" else config.reconciliation_seconds
+            )
             full = (
                 not last
-                or datetime.fromisoformat(string(last)) + timedelta(seconds=config.reconciliation_seconds)
-                <= datetime.now(UTC)
+                or datetime.fromisoformat(string(last)) + timedelta(seconds=interval) <= datetime.now(UTC)
                 or account.meta.get("reconcile_requested")
             )
             await enqueue(db, account, "reconcile" if full else "incremental")
@@ -434,20 +523,46 @@ async def schedule() -> None:
             account.meta = {**account.meta, "reconcile_requested": False}
 
 
+async def next_jobs(limit: int) -> list[UUID]:
+    """Due jobs, at most one per connection (each connection has one pending job at a time)."""
+    async with get_session_factory()() as db:
+        rows = list(
+            await db.execute(
+                select(ConnectorSyncJob.id, ConnectorSyncJob.account_id)
+                .where(ConnectorSyncJob.status.in_(PENDING), ConnectorSyncJob.available_at <= datetime.now(UTC))
+                .order_by(ConnectorSyncJob.available_at, ConnectorSyncJob.created_at)
+                .limit(limit * 4)
+            )
+        )
+    chosen: dict[UUID, UUID] = {}
+    for identifier, account_id in rows:
+        chosen.setdefault(account_id, identifier)
+    return list(chosen.values())[:limit]
+
+
+def sync_capacity() -> int:
+    """Parallel sync steps that fit the DB pool next to ingestion, embedding and API requests."""
+    settings = get_settings()
+    spare = settings.db_pool_size + settings.db_max_overflow - settings.ingestion_workers - 2
+    return max(1, min(settings.connectors.sync_workers, spare // 2))
+
+
 async def connector_worker() -> None:
     while True:
         progressed = False
         try:
             await schedule()
-            async with get_session_factory()() as db:
-                identifier = await db.scalar(
-                    select(ConnectorSyncJob.id)
-                    .where(ConnectorSyncJob.status.in_(PENDING), ConnectorSyncJob.available_at <= datetime.now(UTC))
-                    .order_by(ConnectorSyncJob.available_at, ConnectorSyncJob.created_at)
-                    .limit(1)
-                )
-            if identifier:
-                progressed = await process_job(identifier)
+            identifiers = await next_jobs(sync_capacity())
+            # Different connections sync side by side; the per-job advisory lock keeps each job serial.
+            results = await asyncio.gather(*(process_job(item) for item in identifiers), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    if not isinstance(
+                        result, (SQLAlchemyError, PostgresError, OSError, ValueError, TimeoutError, ConnectorError)
+                    ):
+                        raise result
+                    logger.error("Connector queue unavailable (%s)", type(result).__name__)
+            progressed = any(result is True for result in results)
         except (SQLAlchemyError, PostgresError, OSError, ValueError, TimeoutError, ConnectorError) as error:
             logger.error("Connector queue unavailable (%s)", type(error).__name__)
         # A completed step continues at once; idle, failed or waiting jobs keep the one-second poll.

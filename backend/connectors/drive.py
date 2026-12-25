@@ -218,7 +218,47 @@ class GoogleDriveConnector(OAuthConnector):
     def matches_type(resource: Resource, selection: Selection) -> bool:
         return not selection.mime_types or resource.metadata.get("mime_type") in selection.mime_types
 
+    async def scan_subtree(self, selection: Selection, state: dict[str, object]) -> SyncPage:
+        """List one page of a folder that entered the selected tree, instead of re-scanning everything."""
+        subtree = strings(state.get("subtree", []))
+        folders = strings(state.get("folders", []))
+        drive_tokens = record(state.get("drive_tokens", {}))
+        current = drive_id(subtree[0])
+        params: dict[str, str | int] = {
+            "pageSize": self.config.page_size,
+            "fields": f"nextPageToken,files({FILE_FIELDS})",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+            # Query syntax is constructed only from validated IDs, never raw user query text.
+            "q": f"trashed=false and '{current}' in parents",
+        }
+        if state.get("subtree_page"):
+            params["pageToken"] = string(state["subtree_page"])
+        result = await self.get("/files", params)
+        refs = [file_resource(file) for file in records(result.get("files", []))]
+        children = [drive_id(ref.id) for ref in refs if ref.kind == "folder" and drive_id(ref.id) not in folders]
+        folders = list(dict.fromkeys([*folders, *children]))
+        if len(folders) > self.config.max_sync_resources:
+            raise ConnectorError("too_large", "Selected folder tree exceeds the configured synchronization limit")
+        token = result.get("nextPageToken")
+        remaining = [*(subtree if token else subtree[1:]), *("folder:" + child for child in children)]
+        feeds = ["", *sorted(drive_tokens)]
+        checkpoint = {"page_token": state.get("page_token"), "folders": folders, "drive_tokens": drive_tokens}
+        return SyncPage(
+            resources=[ref for ref in refs if ref.kind != "folder" and self.matches_type(ref, selection)],
+            next_state={
+                **checkpoint,
+                "feed_index": state.get("feed_index", 0),
+                "subtree": remaining,
+                "subtree_page": token or "",
+            },
+            checkpoint=checkpoint,
+            complete=not remaining and number(state.get("feed_index", 0)) >= len(feeds),
+        )
+
     async def incremental_sync(self, selection: Selection, state: dict[str, object]) -> SyncPage:
+        if strings(state.get("subtree", [])):
+            return await self.scan_subtree(selection, state)
         drive_tokens = record(state.get("drive_tokens", {}))
         # User and shared-drive change IDs have different namespaces. Never use a
         # user cursor for a shared drive, or advance one feed past another.
@@ -226,6 +266,10 @@ class GoogleDriveConnector(OAuthConnector):
             return (await self.initial_sync(selection, {})).model_copy(update={"reconcile": True})
         feeds = ["", *sorted(drive_tokens)]
         feed_index = number(state.get("feed_index", 0))
+        if feed_index >= len(feeds):
+            # Every feed was read before a subtree scan finished; nothing is left for this run.
+            checkpoint = {key: state.get(key) for key in ("page_token", "folders", "drive_tokens")}
+            return SyncPage(next_state=state, checkpoint=checkpoint, complete=True)
         feed = feeds[feed_index]
         marker = drive_tokens.get(feed) if feed else state.get("page_token")
         if not marker:
@@ -249,6 +293,7 @@ class GoogleDriveConnector(OAuthConnector):
         selected_drives = {drive_id(value) for value in selection.resource_ids if value.startswith("drive:")}
         refs: list[Resource] = []
         removed: list[str] = []
+        entered: list[str] = []
         for change in records(result.get("changes", [])):
             if change.get("changeType") == "drive":
                 return (await self.initial_sync(selection, {})).model_copy(update={"reconcile": True})
@@ -260,8 +305,15 @@ class GoogleDriveConnector(OAuthConnector):
                 continue
             file = record(change["file"])
             ref = file_resource(file)
-            if ref.kind == "folder" and (string(file["id"]) in folders or file.get("driveId") in selected_drives):
-                return (await self.initial_sync(selection, {})).model_copy(update={"reconcile": True})
+            if ref.kind == "folder":
+                outcome = self.folder_change(file, selection, folders, selected_drives)
+                if outcome == "reconcile":
+                    return (await self.initial_sync(selection, {})).model_copy(update={"reconcile": True})
+                if outcome == "entered":
+                    # Files below it are listed by a subtree scan; later changes in this page see it now.
+                    folders = [*folders, string(file["id"])]
+                    entered.append("folder:" + string(file["id"]))
+                continue
             eligible = (
                 identifier in selection.resource_ids
                 or bool(set(strings(file.get("parents", []))) & set(folders))
@@ -269,9 +321,6 @@ class GoogleDriveConnector(OAuthConnector):
             )
             if file.get("trashed") is True or not eligible or not self.matches_type(ref, selection):
                 removed.append(identifier)
-            elif ref.kind == "folder":
-                # A new/moved folder changes the selected subtree; a resumable reconciliation discovers descendants.
-                return (await self.initial_sync(selection, {})).model_copy(update={"reconcile": True})
             else:
                 refs.append(ref)
         token = result.get("nextPageToken") or result.get("newStartPageToken")
@@ -288,10 +337,33 @@ class GoogleDriveConnector(OAuthConnector):
         return SyncPage(
             resources=refs,
             deleted_ids=removed,
-            next_state={**checkpoint, "feed_index": next_index},
+            next_state={**checkpoint, "feed_index": next_index, "subtree": entered, "subtree_page": ""},
             checkpoint=checkpoint,
-            complete=next_index >= len(feeds),
+            complete=next_index >= len(feeds) and not entered,
         )
+
+    @staticmethod
+    def folder_change(
+        file: dict[str, object], selection: Selection, folders: list[str], selected_drives: set[str]
+    ) -> str:
+        """Decide what a folder change needs: nothing, a subtree scan, or a full reconciliation.
+
+        A full reconciliation is kept only where descendants may have left the selection.
+        """
+        identifier = string(file["id"])
+        known = identifier in folders
+        in_drive = file.get("driveId") in selected_drives
+        if file.get("trashed") is True:
+            return "reconcile" if known or in_drive else "ignore"
+        if in_drive:
+            # Shared-drive selections match descendants by drive, so moves and renames inside need nothing.
+            return "ignore"
+        inside = "folder:" + identifier in selection.resource_ids or bool(
+            set(strings(file.get("parents", []))) & (set(folders) - {identifier})
+        )
+        if known:
+            return "ignore" if inside else "reconcile"
+        return "entered" if inside else "ignore"
 
     async def fetch_resource(self, resource: Resource, selection: Selection) -> FetchResult:
         identifier = drive_id(resource.id)

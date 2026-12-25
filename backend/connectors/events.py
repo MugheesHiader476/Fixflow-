@@ -302,7 +302,16 @@ async def receive(
         revoked = await lifecycle_event(db, provider, account, event)
         if not revoked and account.configuration.get("resource_ids"):
             refs = await adapter(provider, config, account).handle_event(event)
+            busy = await db.scalar(
+                select(ConnectorSyncJob.id)
+                .where(ConnectorSyncJob.account_id == account.id, ConnectorSyncJob.status.in_(PENDING))
+                .limit(1)
+            )
             await enqueue(db, account, "reconcile" if account.meta.get("reconcile_requested") else "incremental")
+            if busy and not refs:
+                # A wake-up hint (Gmail, Drive, GitHub push) may arrive after the running job read
+                # its change feed. Ask for one more incremental poll as soon as that job finishes.
+                account.meta = {**account.meta, "wake_requested": True}
             if refs:
                 pending = records(account.meta.get("pending_events", []))
                 existing_ids = {item.get("id") for item in pending}

@@ -219,6 +219,47 @@ class GitHubConnector(OAuthConnector):
             more,
         )
 
+    async def code_changes(self, name: str, base: str, head: str) -> list[dict[str, object]] | None:
+        """Files changed between two heads, or None when only a full tree listing is safe.
+
+        The compare API lists up to 300 files, and only a fast-forward guarantees that every
+        change since the stored head is in that list (a force push may have dropped commits).
+        """
+        try:
+            result = await self.get(
+                f"/repos/{name}/compare/{quote(base, safe='')}...{quote(head, safe='')}", {"per_page": 1}
+            )
+        except ConnectorError as error:
+            if error.code in {"not_found", "invalid_response"}:
+                return None  # The old head no longer exists (history rewritten).
+            raise
+        files = records(result.get("files", []))
+        if result.get("status") != "ahead" or len(files) >= 300:
+            return None
+        return files
+
+    @staticmethod
+    def code_ref(repo_id: str, branch: str, path: str, sha: str, metadata: dict[str, object]) -> Resource:
+        return Resource(
+            id=f"{repo_id}:file:{branch}:{path}",
+            name=path,
+            kind="source_file",
+            parent_id=repo_id,
+            version=sha,
+            metadata={
+                **metadata,
+                "file_path": path,
+                "blob_sha": sha,
+                "sync_group": f"repository:{repo_id}:code:{branch}",
+                "language": CODE_LANGUAGES.get(PurePosixPath(path).suffix.lower()),
+                "file_role": "readme"
+                if PurePosixPath(path).name.lower().startswith("readme")
+                else "documentation"
+                if PurePosixPath(path).suffix.lower() in {".md", ".rst", ".txt"}
+                else "source",
+            },
+        )
+
     async def initial_sync(self, selection: Selection, state: dict[str, object]) -> SyncPage:
         index = number(state.get("index", 0))
         heads = record(state.get("heads", {}))
@@ -255,8 +296,10 @@ class GitHubConnector(OAuthConnector):
             "provider_permissions": self.repository_access(repo),
         }
         refs: list[Resource] = []
+        deleted: list[str] = []
         code_state: dict[str, object] = {}
         more = False
+        compared = False
         if category == "repository":
             refs = [
                 Resource(
@@ -283,30 +326,30 @@ class GitHubConnector(OAuthConnector):
             ]
         elif category == "code":
             previous_heads = record(state.get("previous_heads", {}))
-            if head and (not since or previous_heads.get(repo_id) != head):
-                items, code_state, more = await self.code_inventory(name, head, state)
-                for item in items:
-                    path = string(item["path"])
-                    refs.append(
-                        Resource(
-                            id=f"{repo_id}:file:{branch}:{path}",
-                            name=path,
-                            kind="source_file",
-                            parent_id=repo_id,
-                            version=string(item["sha"]),
-                            metadata={
-                                **metadata,
-                                "file_path": path,
-                                "blob_sha": string(item["sha"]),
-                                "sync_group": f"repository:{repo_id}:code:{branch}",
-                                "language": CODE_LANGUAGES.get(PurePosixPath(path).suffix.lower()),
-                                "file_role": "readme"
-                                if PurePosixPath(path).name.lower().startswith("readme")
-                                else "documentation"
-                                if PurePosixPath(path).suffix.lower() in {".md", ".rst", ".txt"}
-                                else "source",
-                            },
-                        )
+            previous = previous_heads.get(repo_id)
+            if head and (not since or previous != head):
+                resuming = any(state.get(key) for key in ("tree_cache", "tree_queue", "tree_scanned"))
+                changes = (
+                    await self.code_changes(name, string(previous), head)
+                    if since and previous and not resuming
+                    else None
+                )
+                if changes is not None:
+                    # Fast-forward push: fetch only the changed files and drop deleted/renamed paths.
+                    compared = True
+                    for item in changes:
+                        path, status = string(item["filename"]), item.get("status")
+                        if status == "renamed" and item.get("previous_filename"):
+                            deleted.append(f"{repo_id}:file:{branch}:{string(item['previous_filename'])}")
+                        if status == "removed":
+                            deleted.append(f"{repo_id}:file:{branch}:{path}")
+                        elif item.get("sha"):
+                            refs.append(self.code_ref(repo_id, branch, path, string(item["sha"]), metadata))
+                else:
+                    items, code_state, more = await self.code_inventory(name, head, state)
+                    refs.extend(
+                        self.code_ref(repo_id, branch, string(item["path"]), string(item["sha"]), metadata)
+                        for item in items
                     )
         elif category == "commits" and not head:
             refs = []
@@ -382,11 +425,14 @@ class GitHubConnector(OAuthConnector):
         }
         return SyncPage(
             resources=refs,
+            deleted_ids=deleted,
             next_state=next_state,
             checkpoint={"since": started, "heads": heads},
             complete=next_index >= len(selection.resource_ids),
+            # A compared (partial) listing must not mark the full code inventory as seen.
             completed_inventory_groups=[f"repository:{repo_id}:code:{branch}"]
             if category == "code"
+            and not compared
             and not more
             and (not since or record(state.get("previous_heads", {})).get(repo_id) != head)
             else [],

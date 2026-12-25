@@ -28,6 +28,7 @@ from backend.db.models import (
     ConnectorSyncJob,
     IngestionArtifact,
     KnowledgeSource,
+    PassageIndex,
 )
 from backend.db.session import get_session_factory
 from backend.repositories.parsed import parsed_source
@@ -164,6 +165,10 @@ class NativeFixture:
             return httpx.Response(201, json={"token": "private-installation-token"})
         if path.endswith("/branches/main"):
             return httpx.Response(200, json={"commit": {"sha": "head2" if self.removed else "head1"}})
+        if "/compare/" in path:
+            # A fast-forward push that deletes the only file: only the changed paths are listed.
+            files = [{"filename": "guide.txt", "status": "removed", "sha": "blob1"}] if self.removed else []
+            return httpx.Response(200, json={"status": "ahead", "files": files})
         if "/git/trees/" in path:
             return httpx.Response(
                 200,
@@ -278,6 +283,17 @@ async def test_native_provider_workflow_through_real_pipeline(
     async with get_session_factory()() as db:
         db.info["owner_id"] = "user_test"
         assert all([await parsed_source(db, source.id, "user_test") is None for source in sources])
+        # Removed content is purged, not only hidden: no parsed text, passages or vectors remain.
+        removed_ids = list(
+            await db.scalars(select(ConnectorResource.source_id).where(ConnectorResource.removed_at.is_not(None)))
+        )
+        assert removed_ids
+        for table in (IngestionArtifact, PassageIndex):
+            assert not await db.scalar(
+                select(func.count()).select_from(table).where(table.source_id.in_(removed_ids))
+            )
+        tombstones = list(await db.scalars(select(KnowledgeSource).where(KnowledgeSource.id.in_(removed_ids))))
+        assert tombstones and all(not row.is_active and row.path is None for row in tombstones)
     disconnected = await client.post(f"/api/connectors/{identifier}/disconnect", json={"policy": "purge"})
     assert disconnected.status_code == 200 and disconnected.json()["authentication_status"] == "revoked"
     async with get_session_factory()() as db:

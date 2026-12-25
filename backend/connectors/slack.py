@@ -189,7 +189,10 @@ class SlackConnector(OAuthConnector):
             "/conversations.history",
             {
                 "channel": string(channel["id"]),
-                "limit": min(15, self.config.page_size, number(state.get("limit", self.config.page_size))),
+                "limit": min(
+                    self.config.slack_history_page_size,
+                    number(state.get("limit", self.config.slack_history_page_size)),
+                ),
                 "oldest": oldest,
                 "latest": latest,
                 "cursor": string(state.get("page", "")),
@@ -214,6 +217,13 @@ class SlackConnector(OAuthConnector):
         )
 
     async def incremental_sync(self, selection: Selection, state: dict[str, object]) -> SyncPage:
+        # history only returns messages posted after the last anchor. Edits and reply counts on
+        # recent messages change without a new timestamp, so each poll re-reads a bounded recent
+        # window; unchanged messages are skipped by version before any further request.
+        window = self.config.slack_recent_window_seconds
+        if "anchor" not in state and state.get("since") and window:
+            since = max(0.0, float(string(state["since"])) - window)
+            state = {**state, "since": f"{since:.6f}"}
         return await self.initial_sync(selection, state)
 
     async def fetch_resource(self, resource: Resource, selection: Selection) -> FetchResult:
@@ -241,7 +251,7 @@ class SlackConnector(OAuthConnector):
                 {
                     "channel": channel_id,
                     "ts": string(resource.metadata["thread_ts"]),
-                    "limit": min(15, self.config.page_size),
+                    "limit": self.config.slack_history_page_size,
                     "cursor": string(resource.metadata.get("cursor", "")),
                 },
             )
