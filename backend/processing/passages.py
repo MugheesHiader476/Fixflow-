@@ -266,6 +266,23 @@ def validate_passage(document: CanonicalDocument, passage: Passage) -> None:
             raise ValueError("Passage location mismatch")
 
 
+def validate_stale_passage(document: CanonicalDocument, passage: Passage) -> None:
+    """Integrity of a passage built by an older passage version, still served until its index is rebuilt.
+
+    Its prefix and id follow the older format, so only the evidence itself is checked: same source and canonical
+    document, and every span reconstructs exactly the stored content from today's canonical blocks.
+    """
+    blocks = {b.block_id: b for b in document.blocks}
+    if (
+        passage.source_id != document.source.source_id
+        or passage.source_hash != document.source.sha256
+        or passage.canonical_hash != document.content_hash
+        or any(location.block_id not in blocks for location in passage.spans)
+        or passage.content != "\n\n".join(reconstruct(blocks, s) for s in passage.spans)
+    ):
+        raise ValueError("Stale passage evidence integrity failed")
+
+
 def fitting_end(text: str, start: int, end: int, budget: int) -> int:
     # Character slicing keeps Unicode intact, including tokens containing partial UTF-8 bytes.
     low, high = start + 1, end

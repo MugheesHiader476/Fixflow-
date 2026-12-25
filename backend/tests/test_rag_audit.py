@@ -8,11 +8,13 @@ from uuid import UUID
 import httpx
 import pytest
 
+from backend import main as main_module
 from backend.config import get_settings
 from backend.db.session import get_session_factory
 from backend.processing.passages import build_passages, validate_passage
 from backend.processing.pipeline.runner import run_pipeline
 from backend.processing.temporal import parse_timestamp, query_intent
+from backend.repositories.evidence import refresh_stale_indexes
 from backend.schemas.evidence import EvidenceRequest, IndexRequest, Passage
 from backend.services import evidence as evidence_service
 from backend.services.ingestion import ingest_source
@@ -296,3 +298,39 @@ async def test_answer_endpoint_uses_the_configured_chat_provider(
     result = response.json()
     assert result["status"] == "answered" and result["model"] == "qwen/qwen3.8-27b", result
     assert len(calls) == 1 and result["input_tokens"] == 400
+
+
+@pytest.mark.anyio
+async def test_stale_index_keeps_serving_until_its_rebuild_commits(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D12: after a passage-version change every index was skipped, so search went empty until each was rebuilt."""
+    await indexed(client, "Payment testing is blocking the release.")
+    monkeypatch.setattr("backend.processing.passages.PASSAGE_VERSION", "test-next-cl100k_base")
+    monkeypatch.setattr("backend.repositories.evidence.PASSAGE_VERSION", "test-next-cl100k_base")
+    question = {"question": "Why is payment testing blocking release?", "project": "Atlas"}
+    stale = (await client.post("/api/evidence/search", json=question)).json()["passages"]
+    assert stale and "blocking the release" in stale[0]["passage"]["content"]
+    assert await refresh_stale_indexes() == 1
+    fresh = (await client.post("/api/evidence/search", json=question)).json()["passages"]
+    assert fresh and fresh[0]["passage"]["id"] != stale[0]["passage"]["id"]
+
+
+@pytest.mark.anyio
+async def test_startup_rebuild_can_be_deferred(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    async def fake_refresh() -> int:
+        calls.append(1)
+        return 0
+
+    monkeypatch.setattr(main_module, "refresh_stale_indexes", fake_refresh)
+    monkeypatch.setenv("PASSAGES_REBUILD_ON_STARTUP", "false")
+    get_settings.cache_clear()
+    await main_module.rebuild_stale_indexes()
+    assert calls == []
+    monkeypatch.setenv("PASSAGES_REBUILD_ON_STARTUP", "true")
+    get_settings.cache_clear()
+    await main_module.rebuild_stale_indexes()
+    assert calls == [1]
+    get_settings.cache_clear()

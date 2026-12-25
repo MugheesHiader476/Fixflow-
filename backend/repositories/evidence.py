@@ -15,7 +15,13 @@ from backend.config import get_settings
 from backend.db.models import EmbeddingJob, EvidenceEmbedding, EvidencePassage, KnowledgeSource, PassageIndex
 from backend.db.session import get_session_factory
 from backend.processing.embedding_input import input_hash, profile
-from backend.processing.passages import PASSAGE_VERSION, build_passages, source_metadata, validate_passage
+from backend.processing.passages import (
+    PASSAGE_VERSION,
+    build_passages,
+    source_metadata,
+    validate_passage,
+    validate_stale_passage,
+)
 from backend.processing.pipeline.validation import validate_result
 from backend.processing.temporal import parse_timestamp
 from backend.repositories.parsed import parsed_source
@@ -225,12 +231,9 @@ async def verified(db: AsyncSession, rows: list[EvidencePassage]) -> list[Passag
         if index is None:
             continue
         labels = IndexRequest.model_validate(index.specification)
-        if index.fingerprint != index_fingerprint(result, labels):
-            # Built by another chunking/passage version: never serve it, but do not fail every search.
-            # refresh_stale_indexes() rebuilds it at startup.
-            logger.warning("Skipping stale passage index source=%s until it is rebuilt", source_id)
-            continue
+        stale = index.fingerprint != index_fingerprint(result, labels)
         metadata = source_metadata(result.canonical, labels)
+        accepted: list[Passage] = []
         for row in group:
             passage = Passage.model_validate(row.payload)
             if (
@@ -242,11 +245,22 @@ async def verified(db: AsyncSession, rows: list[EvidencePassage]) -> list[Passag
                     row.embedding_input_hash is not None
                     and row.embedding_input_hash != input_hash(passage.prefix, passage.content)
                 )
-                or any(passage.metadata.get(key) != value for key, value in metadata.items())
+                or (not stale and any(passage.metadata.get(key) != value for key, value in metadata.items()))
             ):
                 raise ValueError("Passage projection mismatch")
-            await asyncio.to_thread(validate_passage, result.canonical, passage)
-            passages.append(passage)
+            if not stale:
+                await asyncio.to_thread(validate_passage, result.canonical, passage)
+            else:
+                # Built by an older passage version: keep serving it until refresh_stale_indexes() swaps in the new
+                # index (one transaction per source), as long as its evidence still matches today's canonical text.
+                try:
+                    await asyncio.to_thread(validate_stale_passage, result.canonical, passage)
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("Skipping stale passage index source=%s until it is rebuilt", source_id)
+                    accepted = []
+                    break
+            accepted.append(passage)
+        passages.extend(accepted)
     return passages
 
 

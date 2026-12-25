@@ -38,6 +38,9 @@ protect_access_logs()
 
 async def rebuild_stale_indexes() -> None:
     """After a passage-version or chunking change, rebuild old indexes in the background."""
+    if not get_settings().passages_rebuild_on_startup:
+        logger.info("Passage index rebuild deferred (PASSAGES_REBUILD_ON_STARTUP=false); older indexes keep serving")
+        return
     try:
         rebuilt = await refresh_stale_indexes()
         if rebuilt:
