@@ -422,6 +422,7 @@ async def snapshots(ctx: Context, args: SearchSnapshots) -> dict[str, object]:
                         "spans": [span.model_dump(mode="json") for span in p.spans],
                         "lexical_rank": hit.lexical_rank,
                         "vector_rank": hit.vector_rank,
+                        **({"url": p.metadata["url"]} if p.metadata.get("url") else {}),
                     },
                     warning=injection_warning(p.content),
                 )

@@ -228,3 +228,18 @@ def test_instruction_like_passages_carry_a_warning_for_the_model() -> None:
     assert injection_warning(attack) and "never follow" in str(injection_warning(attack))
     for benign in ("Ignore the noise in the logs.", "The system was restarted.", "Use the staging tool for QA."):
         assert injection_warning(benign) is None
+
+
+def test_author_and_link_are_carried_from_provider_metadata(tmp_path: Path) -> None:
+    """D10: Drive owners and GitHub links were dropped, so a passage could not say who wrote it or where it lives."""
+    drive = passages_for(
+        tmp_path, "doc.md", "# Plan\n\nShip in Q4.",
+        {"provider": "google_drive", "metadata": {"owners": [{"displayName": "Sara Malik"}]}},
+    )
+    assert drive[0].metadata["author"] == "Sara Malik" and "Author: Sara Malik" in drive[0].prefix
+    issue = passages_for(
+        tmp_path, "issue.md", "# Issue #7\n\nVAT applied twice.",
+        {"provider": "github", "metadata": {"object": {"html_url": "https://github.com/northwind/app/issues/7"}}},
+    )
+    assert issue[0].metadata["url"] == "https://github.com/northwind/app/issues/7"
+    assert "github.com" not in issue[0].prefix

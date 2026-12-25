@@ -28,8 +28,8 @@ DEFAULT_OVERLAP = 0
 LONG_PROSE_OVERLAP = 40
 SLACK_TARGET_TOKENS = 600
 # 2: searchable source names in the prefix. 3: normalized provider dates (sent/posted/modified) in metadata and prefix.
-# 4: quoted email history in its own passages. 5: section paths keep their deepest headings.
-PASSAGE_VERSION = "5-cl100k_base"
+# 4: quoted email history in its own passages. 5: section paths keep their deepest headings. 6: author and link.
+PASSAGE_VERSION = "6-cl100k_base"
 MAX_PASSAGES = 20000
 MAX_PASSAGE_BYTES = 64 * 1024 * 1024
 QUOTED_WARNING = "Quoted text from an earlier email; its sender and date are not this message's"
@@ -83,6 +83,28 @@ def source_date(
     return None, "unknown"
 
 
+def source_url(native: dict[str, object]) -> str | None:
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    for value in (native.get("web_url"), native.get("webViewLink"), native.get("html_url"), item.get("html_url")):
+        if isinstance(value, str) and re.match(r"https://[^\s/]+/", value) and len(value) <= 2048:
+            return value
+    return None
+
+
+def source_author(native: dict[str, object]) -> str | None:
+    owners = native.get("owners")
+    if isinstance(owners, list) and owners and isinstance(owners[0], dict):
+        name = owners[0].get("displayName") or owners[0].get("emailAddress")
+        return str(name) if name else None
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    user = item.get("user") or item.get("author")
+    if isinstance(user, dict) and user.get("login"):
+        return str(user["login"])
+    return None
+
+
 def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[str, object]:
     context = document.source.context
     native = context.get("metadata")
@@ -101,6 +123,11 @@ def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[s
         "date_basis": "owner_supplied" if labels.document_date else basis,
         "source_version": document.source.version,
     }
+    author, url = source_author(native), source_url(native)
+    if author:
+        metadata["author"] = author
+    if url:
+        metadata["url"] = url
     # Deliberately avoid copying arbitrary envelopes/permission/credential fields.
     if document.profile.modality == "email":
         metadata.update(
@@ -139,7 +166,8 @@ def display_date(value: object) -> object:
 
 def prefix(metadata: dict[str, object]) -> str:
     fields = [("Project", "project"), ("Source", "source"), ("Section", "section"), ("Date", "date")]
-    fields += [("Sender", "sender"), ("Subject", "subject"), ("File", "file_path"), ("Function", "function")]
+    fields += [("Sender", "sender"), ("Author", "author"), ("Subject", "subject"), ("File", "file_path")]
+    fields += [("Function", "function")]
     values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else dict(metadata)
     if "date" in values:
         values["date"] = display_date(values["date"])
