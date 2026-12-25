@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { Bookmark, Database, History, PanelLeftClose, Plug, Plus, Settings, ShieldCheck, X } from "lucide-react";
+import { Bookmark, Database, History, ListChecks, PanelLeftClose, Plug, Plus, Settings, ShieldCheck, X } from "lucide-react";
 import { timeAgo } from "@/lib/utils";
 import { listSessions } from "@/lib/api";
 import type { DebugSession } from "@/lib/types";
@@ -14,6 +14,7 @@ const NAV = [
   { href: "/", label: "New chat", icon: Plus },
   { href: "/sources", label: "Knowledge Sources", icon: Database },
   { href: "/connectors", label: "Connected Apps", icon: Plug },
+  { href: "/board", label: "Work board", icon: ListChecks },
   { href: "/history", label: "Conversation History", icon: History },
   { href: "/saved", label: "Saved findings", icon: Bookmark },
 ];

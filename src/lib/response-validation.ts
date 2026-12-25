@@ -99,6 +99,8 @@ function validSession(value: unknown): boolean {
 }
 
 export function validResponse(path: string, value: unknown, method = "GET"): boolean {
+  if (path === "/api/work-items/triage") return validWorkflowResponse(path, value);
+  if (path.startsWith("/api/work-items")) return validWorkResponse(path, value);
   if (path.startsWith("/api/agent/") || path.startsWith("/api/chat/messages")) return validWorkflowResponse(path, value);
   if (path.startsWith("/api/evidence/")) return validEvidenceResponse(path, value);
   if (path.startsWith("/api/connectors")) return validConnectorResponse(path, value);
@@ -116,3 +118,4 @@ import { validConnectorResponse } from "./connector-contracts";
 import { validEvidenceResponse } from "./evidence-contracts";
 
 import { validWorkflowResponse } from "./agent-contracts";
+import { validWorkResponse } from "./work-contracts";

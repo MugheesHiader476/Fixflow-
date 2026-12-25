@@ -384,6 +384,7 @@ class AgentRun(Owned, Timestamped, Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint("status IN ('queued','running','completed','failed','cancelled')", name="ck_agent_run_status"),
+        CheckConstraint("role IN ('assistant','pm','researcher')", name="ck_agent_run_role"),
         Index("ix_agent_runs_pending", "status", "next_attempt_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -401,6 +402,11 @@ class AgentRun(Owned, Timestamped, Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     error: Mapped[str | None] = mapped_column(String(300))
+    # "assistant" is the owner's chat; other roles are agents working the board (backend/services/agent_roles.py).
+    role: Mapped[str] = mapped_column(String(20), default="assistant", server_default="assistant")
+    work_item_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("work_items.id", ondelete="SET NULL"), index=True
+    )
 
 
 class AgentAction(Owned, Timestamped, Base):
@@ -432,3 +438,51 @@ class AgentFile(Owned, Timestamped, Base):
     reference: Mapped[dict[str, object]] = mapped_column(JSONB)
     filename: Mapped[str] = mapped_column(String(255))
     mime_type: Mapped[str] = mapped_column(String(100))
+
+
+class WorkItem(Owned, Timestamped, Base):
+    """A unit of work on the agent board. Agents propose; only the owner makes proposed work real."""
+
+    __tablename__ = "work_items"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('proposed','ready','in_progress','in_review','blocked','done','rejected')",
+            name="ck_work_item_status",
+        ),
+        CheckConstraint("kind IN ('bug','feature','question','followup')", name="ck_work_item_kind"),
+        CheckConstraint("created_by IN ('user','pm')", name="ck_work_item_created_by"),
+        CheckConstraint("priority BETWEEN 1 AND 4", name="ck_work_item_priority"),
+        # One open item per normalized title and owner; agents cannot flood the board with duplicates.
+        Index(
+            "uq_work_items_open_title",
+            "owner_id",
+            "title_key",
+            unique=True,
+            postgresql_where=text("status NOT IN ('done','rejected')"),
+        ),
+        Index("ix_work_items_owner_status", "owner_id", "status"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    title: Mapped[str] = mapped_column(String(160))
+    title_key: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="proposed", server_default="proposed")
+    priority: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
+    summary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    acceptance_criteria: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
+    source_refs: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list, server_default="[]")
+    created_by: Mapped[str] = mapped_column(String(20))
+    created_by_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+
+
+class WorkItemEvent(Owned, Base):
+    """Append-only history of a work item: creation, transitions, agent results and owner notes."""
+
+    __tablename__ = "work_item_events"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    work_item_id: Mapped[UUID] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(20))
+    event: Mapped[str] = mapped_column(String(30))
+    run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+    details: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict, server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

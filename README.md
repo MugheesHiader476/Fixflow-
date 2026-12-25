@@ -104,6 +104,23 @@ The local preflight checks configuration and schema only: `myenev/bin/python -m 
 
 Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id}/thread`, and `POST /api/chat/messages/{id}/cancel`. Creation returns 202 after durable acceptance; the UI polls for the answer, stops after three refresh failures and offers manual refresh. Gateway authentication, owner filtering, source/native ACL checks and model/context/time budgets are retained. The older `/api/chat` remains retired.
 
+## Agent work board
+
+`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Two agents run on the
+same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
+
+- **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
+  checks the board for duplicates and proposes work items, each with acceptance criteria and the evidence it rests on.
+  Proposals start as `proposed` and do nothing until you accept them.
+- **Researcher:** on a `ready` item, press **Start research**. It gathers cited evidence and moves the item to
+  `in review` with its findings, or to `blocked` if the run fails.
+
+Neither agent can send email, prepare files or change anything outside the board; their only writes are board rows.
+Every move is recorded in the item's history. Budgets (`WORK_BOARD__*` in `.env.example`) cap triage runs per day,
+proposals per run and per day, and research runs per item. Scheduled triage is off by default
+(`WORK_BOARD__TRIAGE_INTERVAL_MINUTES=0`) because each run spends chat quota; when set, it only runs for accounts that
+have used triage before.
+
 ## Native setup
 
 Use the existing `myenev` when present. Keep secrets private; copy examples only when the destination file does not already exist.

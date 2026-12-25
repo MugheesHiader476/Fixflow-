@@ -35,13 +35,14 @@ from backend.schemas.agent import (
 from backend.schemas.connectors import Selection
 from backend.schemas.pipeline import digest
 from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
+from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
-from backend.services import agent_actions, agent_files, grok
+from backend.services import agent_actions, agent_files, grok, work_board
+from backend.services.agent_roles import BOARD_TOOLS, instructions, profile, step_limit
 from backend.services.access import owner_id
 from backend.services.workspace_tools import (
     ACTIVE,
-    TOOL_MODELS,
     Context,
     ReadSource,
     authorize,
@@ -53,6 +54,7 @@ from backend.services.workspace_tools import (
     read_canonical,
     snapshots,
     tool_definitions,
+    tool_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,7 +136,13 @@ def context(run: AgentRun) -> Context:
         RunRequest.model_validate(run.request),
         dict(run.scope),
         [Material.model_validate(value) for value in run.materials],
+        run.role,
+        run.work_item_id,
     )
+
+
+def offered_tools(ctx: Context) -> list[dict[str, object]]:
+    return tool_definitions(ctx.request.email_enabled, ctx.providers(), profile(ctx.role).tools)
 
 
 async def owned(db: AsyncSession, identifier: UUID) -> AgentRun:
@@ -164,8 +172,18 @@ async def ancestors(db: AsyncSession, latest: AgentRun, *, limit: int = 8) -> li
     return list(reversed(messages))
 
 
-async def create(db: AsyncSession, request: RunRequest) -> AgentRun:
+async def create(
+    db: AsyncSession,
+    request: RunRequest,
+    *,
+    role: str = "assistant",
+    work_item_id: UUID | None = None,
+    briefing: dict[str, object] | None = None,
+) -> AgentRun:
+    """Admit one durable run. Board roles are server-started, read-only and never follow up a chat."""
     config = get_settings().grok
+    if role != "assistant" and (request.email_enabled or request.parent_run_id or request.allowed_recipients):
+        raise HTTPException(422, "Board agents cannot send email or continue a chat")
     await reserve("agent-run:" + owner_id(db), 60, config.requests_per_minute)
     try:
         request_policy(request.question)
@@ -206,10 +224,12 @@ async def create(db: AsyncSession, request: RunRequest) -> AgentRun:
             for account in accounts
         ]
     }
-    messages: list[dict[str, object]] = [{"role": "system", "content": INSTRUCTIONS}]
+    messages: list[dict[str, object]] = [{"role": "system", "content": instructions(role)}]
     materials: list[dict[str, object]] = []
     if request.parent_run_id:
         parent = await owned(db, request.parent_run_id)
+        if parent.role != "assistant":
+            raise HTTPException(409, "Board agent runs cannot be continued as a chat; start a new chat")
         try:
             request_policy(string(parent.request["question"]))
         except PolicyViolation as error:
@@ -251,8 +271,9 @@ async def create(db: AsyncSession, request: RunRequest) -> AgentRun:
                     "action_mode": request.action_mode,
                     "email_enabled": request.email_enabled,
                     "authorized_recipients": request.allowed_recipients,
-                    "model_step_limit": config.max_steps,
+                    "model_step_limit": step_limit(role, config.max_steps),
                     "prior_evidence": materials,
+                    **({"agent_role": role, **(briefing or {})} if role != "assistant" else {}),
                 },
                 ensure_ascii=False,
             ),
@@ -276,6 +297,8 @@ async def create(db: AsyncSession, request: RunRequest) -> AgentRun:
         model=config.model,
         messages=messages,
         materials=materials,
+        role=role,
+        work_item_id=work_item_id,
         usage={
             "model_calls": 0,
             "input_tokens": 0,
@@ -359,12 +382,16 @@ async def cancel(db: AsyncSession, run: AgentRun) -> None:
 
 async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
     name = string(call["name"])
-    if name not in TOOL_MODELS:
+    entry = tool_model(name)
+    if entry is None:
         raise ValueError("Unknown workspace tool")
+    allowed = profile(ctx.role).tools
+    if (allowed is None and name in BOARD_TOOLS) or (allowed is not None and name not in allowed):
+        raise PolicyViolation("This tool is not available to this agent role")
     if name == "draft_email" and not ctx.request.email_enabled:
         raise PolicyViolation("Email actions were not authorized for this workflow")
     try:
-        args = TOOL_MODELS[name][0].model_validate_json(string(call["arguments"]))
+        args = entry[0].model_validate_json(string(call["arguments"]))
     except ValidationError as error:
         # Correctable within the bounded step budget; never echo argument values.
         fields = sorted({".".join(map(str, item["loc"])) or "arguments" for item in error.errors()})[:8]
@@ -422,6 +449,10 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
         return await native_read(ctx, args)
     if isinstance(args, DraftEmail):
         return await agent_actions.draft(ctx, args)
+    if isinstance(args, ListWorkItems):
+        return await work_board.list_for_agent(ctx, args)
+    if isinstance(args, ProposeWorkItem):
+        return await work_board.propose(ctx, args)
     if isinstance(args, Finish):
         validate_disclosure(args.model_dump(mode="json"), configured_secrets())
         await authorize(ctx, native=True)
@@ -464,11 +495,11 @@ async def process_step(identifier: UUID) -> None:
         ctx = context(run)
         try:
             if run.scope.get("policy_version") != POLICY_VERSION or run.messages[0] != {
-                "role": "system", "content": SYSTEM_PROMPT
+                "role": "system", "content": instructions(run.role)
             }:
                 raise PolicyViolation("Workflow policy changed; start a new workflow")
             request_policy(ctx.request.question)
-        except (PolicyViolation, IndexError):
+        except (PolicyViolation, IndexError, ValueError):
             run.status, run.run_token, run.error = "failed", None, "Workflow request no longer passes current policy"
             return
         try:
@@ -477,7 +508,7 @@ async def process_step(identifier: UUID) -> None:
             run.status, run.run_token, run.error = "cancelled", None, "Workspace access changed"
             return
         call = dict(run.pending_calls[0]) if run.pending_calls else None
-        if call is None and run.steps >= config.max_steps:
+        if call is None and run.steps >= step_limit(run.role, config.max_steps):
             run.status, run.error = (
                 "failed",
                 "Workflow model-step budget exhausted; collected evidence remains available",
@@ -503,9 +534,7 @@ async def process_step(identifier: UUID) -> None:
                 raise
             await authorize(ctx)
             await ensure_mutable(ctx, automatic=True)
-            response = await grok.respond(
-                messages, tool_definitions(ctx.request.email_enabled, ctx.providers()), config
-            )
+            response = await grok.respond(messages, offered_tools(ctx), config)
         else:
             await authorize(ctx)
             if repeated_call(messages, call):
@@ -580,6 +609,8 @@ async def process_step(identifier: UUID) -> None:
             if call is None and not delay:
                 run.usage = {**run.usage, "input_tokens": None, "output_tokens": None}
             run.next_attempt_at = datetime.now(UTC) + timedelta(seconds=delay)
+            if not delay:
+                await work_board.run_stopped(db, run)
             if delay and call is None:
                 run.steps -= 1
                 run.usage = {**run.usage, "model_calls": max(0, (run.usage.get("model_calls") or 0) - 1)}
@@ -595,7 +626,7 @@ async def process_step(identifier: UUID) -> None:
                 usage[key] = usage.get(key, 0) + count if usage.get(key, 0) is not None and count is not None else None
             run.usage = usage
             previous_ids = {item.get("call_id") for item in run.messages if item.get("type") == "function_call"}
-            allowed = {value["name"] for value in tool_definitions(ctx.request.email_enabled, ctx.providers())}
+            allowed = {value["name"] for value in offered_tools(ctx)}
             if any(item["call_id"] in previous_ids or item["name"] not in allowed for item in response.calls):
                 run.status, run.error = "failed", "Unknown or duplicate model tool call rejected"
                 return
@@ -641,6 +672,7 @@ async def process_step(identifier: UUID) -> None:
                 run.pending_calls = run.pending_calls[1:]
                 if result.get("finished"):
                     run.answer, run.status, run.error = record(result["finished"]), "completed", None
+                    await work_board.run_finished(db, run)
                     return
         run.status, run.error = "queued", None
 
