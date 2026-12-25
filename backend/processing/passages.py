@@ -18,6 +18,7 @@ import tiktoken
 
 from backend.processing.pipeline.parsers import render_table
 from backend.processing.pipeline.structure import lexical_code
+from backend.processing.temporal import iso, parse_timestamp
 from backend.schemas.evidence import IndexRequest, Passage, Span
 from backend.schemas.pipeline import Block, CanonicalDocument, digest
 
@@ -26,7 +27,8 @@ SOFT_MAX_TOKENS = 650
 DEFAULT_OVERLAP = 0
 LONG_PROSE_OVERLAP = 40
 SLACK_TARGET_TOKENS = 600
-PASSAGE_VERSION = "2-cl100k_base"  # 2: searchable source names in the prefix
+# 2: searchable source names in the prefix. 3: normalized provider dates (sent/posted/modified) in metadata and prefix.
+PASSAGE_VERSION = "3-cl100k_base"
 MAX_PASSAGES = 20000
 MAX_PASSAGE_BYTES = 64 * 1024 * 1024
 
@@ -51,6 +53,33 @@ def brief(value: object, limit: int = 100) -> str:
     )
 
 
+def source_date(
+    document: CanonicalDocument, native: dict[str, object], email: dict[str, str]
+) -> tuple[str | None, str]:
+    """When the source was sent, posted or last changed, from provider metadata only (never from body text)."""
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    candidates: list[tuple[object, str]] = []
+    if document.profile.modality == "email":
+        candidates += [(native.get("date"), "sent"), (email.get("date"), "sent")]
+        candidates.append((native.get("received_at"), "received"))
+    if document.source.context.get("provider") == "slack" or native.get("message_ts"):
+        candidates += [(native.get("created_at"), "posted"), (native.get("message_ts"), "posted")]
+    candidates += [
+        (native.get("updated_at"), "modified"),
+        (item.get("updated_at"), "modified"),
+        (item.get("published_at"), "published"),
+        (native.get("date"), "source"),
+        (native.get("created_at"), "created"),
+        (item.get("created_at"), "created"),
+    ]
+    for value, basis in candidates:
+        moment = parse_timestamp(value)
+        if moment is not None:
+            return iso(moment), basis
+    return None, "unknown"
+
+
 def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[str, object]:
     context = document.source.context
     native = context.get("metadata")
@@ -61,13 +90,12 @@ def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[s
         for header in headers:
             if isinstance(header, dict):
                 email.setdefault(str(header.get("name", "")).lower(), str(header.get("value", "")))
+    moment, basis = source_date(document, native, email)
     metadata: dict[str, object] = {
         "project": labels.project,
         "source": labels.title or context.get("title") or context.get("filename") or document.source.filename,
-        "date": labels.document_date.isoformat()
-        if labels.document_date
-        else (native.get("date") or email.get("date") or native.get("created_at") or "Unknown"),
-        "date_basis": "owner_supplied" if labels.document_date else "source_metadata",
+        "date": labels.document_date.isoformat() if labels.document_date else (moment or "Unknown"),
+        "date_basis": "owner_supplied" if labels.document_date else basis,
         "source_version": document.source.version,
     }
     # Deliberately avoid copying arbitrary envelopes/permission/credential fields.
@@ -100,10 +128,18 @@ def searchable_name(value: object) -> str:
     return f"{words} ({name})" if words and words != name and re.search(r"[_\-.]", name) else name
 
 
+def display_date(value: object) -> object:
+    """`2026-11-06T06:30:00Z` → `2026-11-06`: one token-cheap form that keyword and vector search both match."""
+    text = str(value or "")
+    return text[:10] if re.match(r"\d{4}-\d{2}-\d{2}", text) else value
+
+
 def prefix(metadata: dict[str, object]) -> str:
     fields = [("Project", "project"), ("Source", "source"), ("Section", "section"), ("Date", "date")]
     fields += [("Sender", "sender"), ("Subject", "subject"), ("File", "file_path"), ("Function", "function")]
-    values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else metadata
+    values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else dict(metadata)
+    if "date" in values:
+        values["date"] = display_date(values["date"])
     return "\n".join(f"{label}: {brief(values[key], 24)}" for label, key in fields if key in values)
 
 
