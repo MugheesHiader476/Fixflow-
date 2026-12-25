@@ -1,6 +1,6 @@
 """Regression tests for the RAG audit defects (RAG_AUDIT.md); each failed before its fix."""
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -10,6 +10,7 @@ import pytest
 from backend.db.session import get_session_factory
 from backend.processing.passages import build_passages, validate_passage
 from backend.processing.pipeline.runner import run_pipeline
+from backend.processing.temporal import parse_timestamp, query_intent
 from backend.schemas.evidence import EvidenceRequest, IndexRequest, Passage
 from backend.services import evidence as evidence_service
 from backend.services.ingestion import ingest_source
@@ -126,3 +127,40 @@ async def test_date_bounds_filter_sources_by_their_date(client: httpx.AsyncClien
     assert await chat_search("release target", before=date(2026, 10, 20)) == ["The release target is Friday."]
     assert await chat_search("release target", after=date(2026, 12, 1)) == []
 
+
+@pytest.mark.anyio
+async def test_latest_questions_prefer_the_newest_matching_source(client: httpx.AsyncClient) -> None:
+    """D5: "latest" questions ranked an older, slightly denser match above the newer answer."""
+    await dated(client, "# Release\n\nThe release target is Friday. The release target was agreed.", "2026-10-01")
+    await dated(client, "# Release\n\nThe release target is Monday.", "2026-11-01")
+    assert await chat_search("What is the latest release target?") == ["The release target is Monday."]
+    assert "Friday" in (await chat_search("release target"))[0]
+
+
+NOW = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)  # a Friday
+
+
+@pytest.mark.parametrize(
+    ("question", "start", "end", "recency"),
+    [
+        ("what changed last week", datetime(2026, 12, 14, tzinfo=UTC), datetime(2026, 12, 21, tzinfo=UTC), False),
+        ("emails from the past 10 days", NOW - timedelta(days=10), None, False),
+        ("decisions since 2026-11-01", datetime(2026, 11, 1, tzinfo=UTC), None, False),
+        ("notes before November 2026", None, datetime(2026, 11, 1, tzinfo=UTC), False),
+        ("anything today", datetime(2026, 12, 25, tzinfo=UTC), datetime(2026, 12, 26, tzinfo=UTC), False),
+        ("What is the latest release target?", None, None, True),
+        # Months and quarters usually describe events in the text, so they stay keywords, not windows.
+        ("What broke checkout in October?", None, None, False),
+        ("Q3 enterprise ARR target", None, None, False),
+    ],
+)
+def test_query_time_intent(question: str, start: datetime | None, end: datetime | None, recency: bool) -> None:
+    intent = query_intent(question, NOW)
+    assert (intent.start, intent.end, intent.recency) == (start, end, recency)
+
+
+def test_timestamps_parse_from_every_provider_format() -> None:
+    expected = datetime(2026, 10, 16, 12, 0, tzinfo=UTC)
+    for value in ("2026-10-16T12:00:00Z", "2026-10-16T17:00:00+05:00", "Fri, 16 Oct 2026 12:00:00 +0000", 1792152000):
+        assert parse_timestamp(value) == expected
+    assert parse_timestamp("Unknown") is None and parse_timestamp("not a date") is None

@@ -9,6 +9,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.processing.passages import SLACK_TARGET_TOKENS, tokens
+from backend.processing.temporal import TimeIntent, parse_timestamp, query_intent
 from backend.repositories import evidence as repository
 from backend.schemas.evidence import (
     AnswerDraft,
@@ -76,6 +77,32 @@ def add_hit(
     return True
 
 
+RECENCY_BOOST = 0.25
+WINDOW_BOOST = 0.3
+OUTSIDE_WINDOW_PENALTY = 0.2
+
+
+def apply_time_intent(hits: list[EvidenceHit], intent: TimeIntent) -> list[EvidenceHit]:
+    """Re-weight matches by source date: newer first for "latest/current", in-window first for "last week".
+
+    Multiplicative, so it works on lexical scores and on fused reciprocal-rank scores alike, and never lets an
+    unrelated recent passage outrank a strong match by date alone. Undated sources keep their score.
+    """
+    if not hits or not (intent.recency or intent.window):
+        return hits
+    moments = {hit.passage.id: parse_timestamp(hit.passage.metadata.get("date")) for hit in hits}
+    newest = sorted({m for m in moments.values() if m is not None}, reverse=True)
+    adjusted = []
+    for hit in hits:
+        moment, factor = moments[hit.passage.id], 1.0
+        if intent.recency and moment is not None and len(newest) > 1:
+            factor += RECENCY_BOOST * (1 - newest.index(moment) / (len(newest) - 1))
+        if intent.window and moment is not None:
+            factor *= 1 + WINDOW_BOOST if intent.contains(moment) else 1 - OUTSIDE_WINDOW_PENALTY
+        adjusted.append(hit.model_copy(update={"score": hit.score * factor}))
+    return adjusted
+
+
 def evict_weaker(selected: list[EvidenceHit], anchor: EvidenceHit) -> bool:
     """Drop the weakest direct match ranked below `anchor` from another source; False if none qualifies."""
     weaker = [
@@ -127,6 +154,10 @@ async def search(
     matches = await repository.candidates(db, request)
     if request.retrieval == "hybrid":
         matches = await hybrid(db, request, matches, embedding or EmbeddingConfig(), usage, warnings)
+    intent = query_intent(request.question)
+    matches = apply_time_intent(matches, intent)
+    if intent.window:
+        warnings.append(f"Results dated {intent.label} rank first; dates are when a source was sent or last changed.")
     if (request.after or request.before) and not matches:
         warnings.append("No dated source matched in that date range; undated sources are excluded by date filters.")
     matches.sort(key=lambda h: (-h.score, h.passage.id))
