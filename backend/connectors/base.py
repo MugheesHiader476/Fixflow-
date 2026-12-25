@@ -81,7 +81,7 @@ class OAuthConnector:
             "response_type": "code",
         }
         if self.provider == "slack":
-            parameters["user_scope"] = ",".join(self.scopes)
+            parameters["user_scope"] = ",".join(self.authorization_scopes)
         else:
             parameters.update(
                 code_challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())

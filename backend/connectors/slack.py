@@ -30,6 +30,45 @@ class SlackConnector(OAuthConnector):
     authorization_endpoint = "https://slack.com/oauth/v2/authorize"
     exchange_endpoint = "https://slack.com/api/oauth.v2.access"
     api_root = "https://slack.com/api"
+    write_scope = "chat:write"
+
+    @property
+    def authorization_scopes(self) -> tuple[str, ...]:
+        return self.scopes + ((self.write_scope,) if self.config.slack_write_enabled else ())
+
+    async def post_message(self, channel: str, text: str, thread_ts: str | None) -> str:
+        """Post one owner-approved message as the connected user; never retried, because delivery may be unknown."""
+        if not ID.fullmatch(channel):
+            raise ConnectorError("invalid_resource", "Invalid Slack channel")
+        payload: dict[str, object] = {"channel": channel, "text": text, "unfurl_links": False, "unfurl_media": False}
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        token = await self.access_token()
+        result = record(
+            await self.http.request(
+                "POST", self.api_root + "/chat.postMessage", token=token, payload=payload, retry=False
+            )
+        )
+        if result.get("ok") is not True:
+            error = result.get("error")
+            code = (
+                "reauth_required"
+                if error in {"invalid_auth", "token_revoked", "token_expired", "account_inactive"}
+                else "missing_scope"
+                if error in {"missing_scope", "not_allowed_token_type"}
+                else "inaccessible"
+                if error in {"not_in_channel", "channel_not_found", "is_archived", "restricted_action"}
+                else "not_found"
+                if error == "thread_not_found"
+                else "rate_limited"
+                if error == "ratelimited"
+                else "provider_error"
+            )
+            raise ConnectorError(code, "Slack did not accept the message; check the channel and permissions")
+        ts = string(result.get("ts", ""))
+        if not re.fullmatch(r"\d{1,12}\.\d{1,9}", ts):
+            raise ValueError("Invalid Slack delivery identity")
+        return ts
 
     async def get(
         self, path: str, params: dict[str, str | int] | None = None, *, token: str | None = None

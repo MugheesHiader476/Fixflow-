@@ -11,8 +11,13 @@ export interface WorkflowMaterial {
 export interface WorkflowAction {
   id: string;
   account_id: string;
+  kind?: "email" | "slack_message" | "github_comment";
   status: "draft" | "dispatching" | "sent" | "blocked" | "unknown";
-  payload: { recipient?: string; subject?: string; body?: string };
+  payload: {
+    recipient?: string; subject?: string; body?: string;
+    channel?: string; thread_ts?: string | null; text?: string;
+    repository?: string; issue_number?: number; issue_title?: string;
+  };
   payload_hash: string;
   provider_message_id: string | null;
   error: string | null;

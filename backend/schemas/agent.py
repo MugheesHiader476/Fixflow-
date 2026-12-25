@@ -132,6 +132,32 @@ class DraftEmail(ToolArgs):
         return email_address(value)
 
 
+class DraftSlackMessage(ToolArgs):
+    channel_id: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,100}$", description="A selected Slack channel ID")
+    text: str = Field(min_length=1, max_length=4000)
+    thread_ts: str | None = Field(
+        default=None, pattern=r"^\d{1,12}\.\d{1,9}$", description="Reply in this thread (its first message ts)"
+    )
+    evidence_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("text")
+    @classmethod
+    def valid_text(cls, value: str) -> str:
+        return validate_text(value, maximum=4000)
+
+
+class DraftGitHubComment(ToolArgs):
+    resource_id: str = Field(min_length=1, max_length=100, description="Selected repository numeric ID")
+    issue_number: int = Field(ge=1, le=10_000_000, description="Issue or pull request number")
+    body: str = Field(min_length=1, max_length=8000)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("body")
+    @classmethod
+    def valid_body(cls, value: str) -> str:
+        return validate_text(value, maximum=8000)
+
+
 class Material(Contract):
     id: str
     title: str
@@ -173,6 +199,7 @@ class ActionApproval(Contract):
 class ActionView(Contract):
     id: UUID
     account_id: UUID
+    kind: str = "email"
     status: str
     payload: dict[str, object]
     payload_hash: str

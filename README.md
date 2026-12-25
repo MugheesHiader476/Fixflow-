@@ -106,18 +106,28 @@ Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id
 
 ## Agent work board
 
-`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Two agents run on the
-same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
+`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Three agents run on
+the same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
 
 - **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
   checks the board for duplicates and proposes work items, each with acceptance criteria and the evidence it rests on.
   Proposals start as `proposed` and do nothing until you accept them.
 - **Researcher:** on a `ready` item, press **Start research**. It gathers cited evidence and moves the item to
   `in review` with its findings, or to `blocked` if the run fails.
+- **Communicator:** on an accepted item, press **Draft replies**, optionally saying what the reply should say. It
+  drafts an email reply, a Slack message or a GitHub comment from the item and its research. Each draft waits on the
+  item for you to read and press **Approve and send**; nothing goes out automatically.
 
-Neither agent can send email, prepare files or change anything outside the board; their only writes are board rows.
+The manager and researcher cannot send email, prepare files or change anything outside the board. The communicator only
+drafts. Slack and GitHub drafts are off until you enable them: set `CONNECTORS__SLACK_WRITE_ENABLED=true`, add the
+`chat:write` user scope to your Slack app and reconnect Slack; set `CONNECTORS__GITHUB_WRITE_ENABLED=true` and give the
+GitHub App Issues and Pull requests write permission.
+
+New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
+handed to the next triage. To triage automatically when they arrive, set `WORK_BOARD__EVENT_TRIAGE_ENABLED=true`.
+
 Every move is recorded in the item's history. Budgets (`WORK_BOARD__*` in `.env.example`) cap triage runs per day,
-proposals per run and per day, and research runs per item. Scheduled triage is off by default
+proposals per run and per day, and research and drafting runs per item. Scheduled triage is off by default
 (`WORK_BOARD__TRIAGE_INTERVAL_MINUTES=0`) because each run spends chat quota; when set, it only runs for accounts that
 have used triage before.
 

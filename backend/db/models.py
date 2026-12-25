@@ -384,7 +384,7 @@ class AgentRun(Owned, Timestamped, Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint("status IN ('queued','running','completed','failed','cancelled')", name="ck_agent_run_status"),
-        CheckConstraint("role IN ('assistant','pm','researcher')", name="ck_agent_run_role"),
+        CheckConstraint("role IN ('assistant','pm','researcher','communicator')", name="ck_agent_run_role"),
         Index("ix_agent_runs_pending", "status", "next_attempt_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -417,10 +417,12 @@ class AgentAction(Owned, Timestamped, Base):
         UniqueConstraint("run_id", "payload_hash", name="uq_agent_action_payload"),
         UniqueConstraint("run_id", "intent_hash", name="uq_agent_action_intent"),
         CheckConstraint("status IN ('draft','dispatching','sent','blocked','unknown')", name="ck_agent_action_status"),
+        CheckConstraint("kind IN ('email','slack_message','github_comment')", name="ck_agent_action_kind"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     run_id: Mapped[UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True)
     account_id: Mapped[UUID] = mapped_column(ForeignKey("connector_accounts.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(30), default="email", server_default="email")
     status: Mapped[str] = mapped_column(String(20), default="draft", server_default="draft")
     payload: Mapped[dict[str, object]] = mapped_column(JSONB)
     payload_hash: Mapped[str] = mapped_column(String(64))
@@ -488,3 +490,25 @@ class WorkItemEvent(Owned, Base):
     run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
     details: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict, server_default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WorkEvent(Owned, Base):
+    """New activity from an incremental sync (new mail, Slack message, issue, pull request) awaiting triage."""
+
+    __tablename__ = "work_events"
+    __table_args__ = (
+        UniqueConstraint("account_id", "external_id", "external_version", name="uq_work_event_version"),
+        Index("ix_work_events_pending", "owner_id", "triaged_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("connector_accounts.id", ondelete="CASCADE"), index=True)
+    provider: Mapped[str] = mapped_column(String(30))
+    kind: Mapped[str] = mapped_column(String(30))
+    external_id: Mapped[str] = mapped_column(String(2048))
+    external_version: Mapped[str] = mapped_column(String(300))
+    title: Mapped[str] = mapped_column(String(255))
+    source_id: Mapped[UUID | None] = mapped_column(ForeignKey("knowledge_sources.id", ondelete="SET NULL"))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    triaged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    triage_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))

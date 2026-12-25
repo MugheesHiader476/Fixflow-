@@ -13,12 +13,20 @@ from pathlib import PurePosixPath
 from urllib.parse import quote
 from uuid import UUID
 
-from backend.connectors.core import ConnectorError, record, records, string, strings, unbase64
+from backend.connectors.core import ConnectorError, number, record, records, string, strings, unbase64
 from backend.connectors.drive import FILE_FIELDS, FOLDER, GoogleDriveConnector, drive_id, file_resource
 from backend.connectors.github import GitHubConnector
 from backend.connectors.gmail import GmailConnector
 from backend.connectors.slack import SlackConnector
-from backend.schemas.agent import DraftEmail, PrepareFile, ReadProvider, SearchProvider, email_address
+from backend.schemas.agent import (
+    DraftEmail,
+    DraftGitHubComment,
+    DraftSlackMessage,
+    PrepareFile,
+    ReadProvider,
+    SearchProvider,
+    email_address,
+)
 from backend.schemas.connectors import FetchResult, QuerySpec, Resource, Selection
 from backend.services.uploads import safe_filename
 
@@ -485,4 +493,92 @@ class NativeWorkspace:
         except (KeyError, TypeError, ValueError) as error:
             raise ConnectorError(
                 "delivery_unknown", "Gmail delivery receipt was invalid; no automatic resend"
+            ) from error
+
+    # Slack messages and GitHub comments drafted by board agents. Posting happens only on the owner's approval.
+
+    async def slack_payload(self, draft: DraftSlackMessage) -> dict[str, object]:
+        connector = self.connector
+        if not isinstance(connector, SlackConnector):
+            raise ConnectorError("unsupported", "Choose a Slack connection for Slack messages")
+        if draft.channel_id not in self.selection.resource_ids:
+            raise ConnectorError("inaccessible", "Slack messages can only go to a selected channel")
+        channel = await connector.channel(draft.channel_id)
+        return {
+            "channel_id": draft.channel_id,
+            "channel": string(channel.get("name", draft.channel_id))[:100],
+            "thread_ts": draft.thread_ts,
+            "text": draft.text,
+            "evidence_ids": draft.evidence_ids,
+        }
+
+    async def post_slack(
+        self, payload: dict[str, object], *, before_send: Callable[[], Awaitable[None]]
+    ) -> str:
+        connector = self.connector
+        if not isinstance(connector, SlackConnector) or connector.account is None:
+            raise ConnectorError("unsupported", "Use a connected Slack account")
+        if not connector.config.slack_write_enabled or connector.write_scope not in connector.account.scopes:
+            raise ConnectorError(
+                "missing_scope", "Enable Slack posting on the server and reconnect Slack to grant chat:write"
+            )
+        channel = string(payload["channel_id"])
+        if channel not in self.selection.resource_ids:
+            raise ConnectorError("inaccessible", "The channel is no longer selected")
+        await connector.channel(channel)
+        await before_send()
+        try:
+            thread = payload.get("thread_ts")
+            return await connector.post_message(channel, string(payload["text"]), string(thread) if thread else None)
+        except ConnectorError as error:
+            if error.code in {"reauth_required", "inaccessible", "not_found", "rate_limited", "missing_scope"}:
+                raise
+            raise ConnectorError(
+                "delivery_unknown", "Slack delivery could not be confirmed; no automatic resend"
+            ) from error
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorError(
+                "delivery_unknown", "Slack delivery receipt was invalid; no automatic resend"
+            ) from error
+
+    async def github_payload(self, draft: DraftGitHubComment) -> dict[str, object]:
+        connector = self.connector
+        if not isinstance(connector, GitHubConnector):
+            raise ConnectorError("unsupported", "Choose a GitHub connection for GitHub comments")
+        _, full_name, token = await self.github_repository(draft.resource_id)
+        issue = record(await connector.get(f"/repos/{full_name}/issues/{draft.issue_number}", token=token))
+        if number(issue.get("number", 0)) != draft.issue_number:
+            raise ConnectorError("not_found", "The issue or pull request was not found in the selected repository")
+        return {
+            "resource_id": draft.resource_id,
+            "repository": full_name,
+            "issue_number": draft.issue_number,
+            "issue_title": string(issue.get("title", ""))[:200],
+            "is_pull_request": "pull_request" in issue,
+            "body": draft.body,
+            "evidence_ids": draft.evidence_ids,
+        }
+
+    async def comment_github(
+        self, payload: dict[str, object], *, before_send: Callable[[], Awaitable[None]]
+    ) -> str:
+        connector = self.connector
+        if not isinstance(connector, GitHubConnector):
+            raise ConnectorError("unsupported", "Use a connected GitHub account")
+        repo, full_name, _ = await self.github_repository(string(payload["resource_id"]))
+        if full_name != payload.get("repository"):
+            raise ConnectorError("processing", "The repository changed; review a fresh draft")
+        token = await connector.write_token(repo)
+        await before_send()
+        try:
+            return await connector.comment(full_name, number(payload["issue_number"]), string(payload["body"]), token)
+        except ConnectorError as error:
+            if error.code in {"reauth_required", "inaccessible", "not_found", "rate_limited", "missing_scope"}:
+                raise
+            raise ConnectorError(
+                "delivery_unknown", "GitHub comment delivery could not be confirmed; no automatic resend"
+            ) from error
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorError(
+                "delivery_unknown", "GitHub comment receipt was invalid; no automatic resend"
             ) from error

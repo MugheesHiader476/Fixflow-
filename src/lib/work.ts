@@ -1,5 +1,5 @@
 import { apiFetch } from "./api";
-import type { WorkflowRun } from "./agent";
+import type { WorkflowAction, WorkflowRun } from "./agent";
 
 export type WorkStatus = "proposed" | "ready" | "in_progress" | "in_review" | "blocked" | "done" | "rejected";
 export type WorkKind = "bug" | "feature" | "question" | "followup";
@@ -41,6 +41,14 @@ export interface WorkRun {
 export interface WorkItemDetail extends WorkItem {
   events: WorkEvent[];
   runs: WorkRun[];
+  actions: WorkflowAction[];
+}
+export interface WorkActivity {
+  id: string;
+  provider: string;
+  kind: string;
+  title: string;
+  occurred_at: string;
 }
 
 export const WORK_COLUMNS: { status: WorkStatus; label: string }[] = [
@@ -73,4 +81,10 @@ export function researchWorkItem(id: string): Promise<WorkItemDetail> {
 }
 export function runTriage(focus: string | null): Promise<WorkflowRun> {
   return apiFetch("/api/work-items/triage", { method: "POST", body: JSON.stringify({ focus }) });
+}
+export function workActivity(signal?: AbortSignal): Promise<WorkActivity[]> {
+  return apiFetch("/api/work-items/events", { signal });
+}
+export function draftReplies(id: string, note: string | null): Promise<WorkItemDetail> {
+  return apiFetch(`/api/work-items/${encodeURIComponent(id)}/draft`, { method: "POST", body: JSON.stringify({ note }) });
 }

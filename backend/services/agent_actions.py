@@ -1,4 +1,4 @@
-"""Immutable email outbox. Ambiguous delivery is never retried automatically."""
+"""Immutable outbox for email, Slack messages and GitHub comments. Ambiguous delivery is never retried automatically."""
 
 from uuid import UUID, uuid4
 
@@ -9,10 +9,10 @@ from sqlalchemy.dialects.postgresql import insert
 from backend.connectors.core import ConnectorError
 from backend.db.models import AgentAction
 from backend.db.session import get_session_factory
-from backend.schemas.agent import ActionView, DraftEmail
+from backend.schemas.agent import ActionView, DraftEmail, DraftGitHubComment, DraftSlackMessage
 from backend.schemas.pipeline import digest
-from backend.security.policy import POLICY_VERSION, PolicyViolation, outbound_email
-from backend.security.rates import email_dispatch
+from backend.security.policy import POLICY_VERSION, PolicyViolation, outbound_email, validate_disclosure, validate_text
+from backend.security.rates import email_dispatch, outbound_dispatch
 from backend.security.runtime import configured_secrets, request_policy
 from backend.services.workspace_tools import Context, authorize, connection, ensure_mutable, lock_authority
 
@@ -21,6 +21,7 @@ def view(action: AgentAction) -> ActionView:
     return ActionView(
         id=action.id,
         account_id=action.account_id,
+        kind=action.kind,
         status=action.status,
         payload=action.payload,
         payload_hash=action.payload_hash,
@@ -29,10 +30,32 @@ def view(action: AgentAction) -> ActionView:
     )
 
 
-async def draft(ctx: Context, args: DraftEmail) -> dict[str, object]:
-    if not ctx.request.email_enabled:
+KINDS: dict[type, str] = {DraftEmail: "email", DraftSlackMessage: "slack_message", DraftGitHubComment: "github_comment"}
+TEXT_FIELD = {"email": "body", "slack_message": "text", "github_comment": "body"}
+
+
+def outbound_policy(kind: str, payload: dict[str, object]) -> None:
+    """Every outbound kind passes secret/disclosure checks; email keeps its stricter header rules."""
+    if kind == "email":
+        outbound_email(payload, configured_secrets())
+        return
+    validate_disclosure(payload, configured_secrets())
+    text = payload.get(TEXT_FIELD[kind])
+    if not isinstance(text, str):
+        raise PolicyViolation("Message content is invalid")
+    validate_text(text, maximum=8000)
+
+
+async def draft(ctx: Context, args: DraftEmail | DraftSlackMessage | DraftGitHubComment) -> dict[str, object]:
+    kind = KINDS[type(args)]
+    if kind == "email" and not ctx.request.email_enabled:
         raise PolicyViolation("Email actions were not authorized for this workflow")
-    outbound_email(args.model_dump(mode="json"), configured_secrets())
+    if kind != "email" and ctx.role != "communicator":
+        raise PolicyViolation("Only the communicator agent drafts Slack messages and GitHub comments")
+    if kind == "email":
+        outbound_email(args.model_dump(mode="json"), configured_secrets())
+    else:
+        outbound_policy(kind, args.model_dump(mode="json"))
     await ensure_mutable(ctx, automatic=True)
     known = {item.id for item in ctx.materials}
     if known and not args.evidence_ids:
@@ -41,7 +64,12 @@ async def draft(ctx: Context, args: DraftEmail) -> dict[str, object]:
         raise ConnectorError("invalid_query", "Email draft references unknown workspace evidence")
     await authorize(ctx, native=True)
     workspace, _ = await connection(ctx, args.account_id)
-    payload = await workspace.email_payload(args)
+    if isinstance(args, DraftSlackMessage):
+        payload = await workspace.slack_payload(args)
+    elif isinstance(args, DraftGitHubComment):
+        payload = await workspace.github_payload(args)
+    else:
+        payload = await workspace.email_payload(args)
     fingerprint = digest(payload)
     intent = digest({key: value for key, value in payload.items() if key not in {"original_version", "evidence_ids"}})
     async with get_session_factory().begin() as db:
@@ -53,6 +81,7 @@ async def draft(ctx: Context, args: DraftEmail) -> dict[str, object]:
                 owner_id=ctx.owner,
                 run_id=ctx.run_id,
                 account_id=args.account_id,
+                kind=kind,
                 payload=payload,
                 payload_hash=fingerprint,
                 intent_hash=intent,
@@ -70,27 +99,36 @@ async def draft(ctx: Context, args: DraftEmail) -> dict[str, object]:
             raise HTTPException(409, "The email draft could not be persisted")
         identifier = action.id
         fingerprint = action.payload_hash
-    if ctx.request.action_mode == "auto" and args.recipient in ctx.request.allowed_recipients:
+    automatic = (
+        isinstance(args, DraftEmail)
+        and ctx.request.action_mode == "auto"
+        and args.recipient in ctx.request.allowed_recipients
+    )
+    if automatic:
         await execute(ctx, identifier, fingerprint, automatic=True)
     async with get_session_factory()() as db:
         action = await db.get(AgentAction, identifier)
         if action is None:
-            raise HTTPException(404, "The email draft no longer exists")
+            raise HTTPException(404, "The draft no longer exists")
+        if isinstance(args, DraftEmail):
+            target: dict[str, object] = {"recipient": args.recipient, "subject": action.payload.get("subject")}
+        elif isinstance(args, DraftSlackMessage):
+            target = {"channel": action.payload.get("channel"), "thread_ts": args.thread_ts}
+        else:
+            target = {"repository": action.payload.get("repository"), "issue_number": args.issue_number}
         return {
             "action_id": str(action.id),
+            "kind": kind,
             "status": action.status,
-            "recipient": args.recipient,
-            "subject": action.payload.get("subject"),
+            **target,
             "provider_message_id": action.provider_message_id,
             "error": action.error,
-            "authorization": "automatic recipient policy"
-            if ctx.request.action_mode == "auto" and args.recipient in ctx.request.allowed_recipients
-            else "review and execute this exact draft",
+            "authorization": "automatic recipient policy" if automatic else "review and execute this exact draft",
         }
 
 
 async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automatic: bool = False) -> ActionView:
-    if not ctx.request.email_enabled or ctx.scope.get("policy_version") != POLICY_VERSION:
+    if ctx.scope.get("policy_version") != POLICY_VERSION:
         raise HTTPException(403, "Start a new workflow with explicit email permission")
     try:
         request_policy(ctx.request.question)
@@ -114,15 +152,20 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
             raise HTTPException(409, "Draft content changed; refresh and review it again")
         if action.status == "sent":
             return view(action)
+        if action.kind == "email" and not ctx.request.email_enabled:
+            raise HTTPException(403, "Start a new workflow with explicit email permission")
+        if action.kind != "email" and (automatic or ctx.role != "communicator"):
+            raise HTTPException(403, "Slack messages and GitHub comments need the owner's approval")
         if action.status in {"dispatching", "unknown"}:
+            place = {"email": "Gmail", "slack_message": "Slack", "github_comment": "GitHub"}[action.kind]
             action.status, action.error = (
                 "unknown",
-                "Delivery is uncertain; check Gmail before preparing any new message",
+                f"Delivery is uncertain; check {place} before preparing any new message",
             )
             return view(action)
-        account_id, payload = action.account_id, dict(action.payload)
+        account_id, payload, kind = action.account_id, dict(action.payload), action.kind
         try:
-            outbound_email(payload, configured_secrets())
+            outbound_policy(kind, payload)
         except PolicyViolation as error:
             action.status, action.error = "blocked", str(error)
             return view(action).model_copy(update={"payload": {}})
@@ -133,14 +176,19 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
 
         async def before_send() -> None:
             try:
-                outbound_email(payload, configured_secrets())
+                outbound_policy(kind, payload)
             except PolicyViolation as error:
                 raise ConnectorError("policy_violation", str(error)) from error
             await ensure_mutable(ctx, automatic=automatic)
             await authorize(ctx)
-            await email_dispatch(ctx.owner)
+            await (email_dispatch(ctx.owner) if kind == "email" else outbound_dispatch(ctx.owner))
 
-        message_id = await workspace.send_email(payload, identifier, before_send=before_send)
+        if kind == "slack_message":
+            message_id = await workspace.post_slack(payload, before_send=before_send)
+        elif kind == "github_comment":
+            message_id = await workspace.comment_github(payload, before_send=before_send)
+        else:
+            message_id = await workspace.send_email(payload, identifier, before_send=before_send)
     except ConnectorError as error:
         async with get_session_factory().begin() as db:
             action = await db.get(AgentAction, identifier, with_for_update=True)

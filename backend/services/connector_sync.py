@@ -237,7 +237,7 @@ async def process_job(identifier: UUID) -> bool:
                     ):
                         return False
                     for envelope in fetched.envelopes:
-                        changed = await register(db, current, envelope, assets)
+                        changed = await register(db, current, envelope, assets, events=mode == "incremental")
                         field = "queued" if changed else "unchanged"
                         progress[field] = progress.get(field, 0) + 1
                         audit(

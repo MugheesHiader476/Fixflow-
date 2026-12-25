@@ -25,6 +25,8 @@ from backend.repositories.parsed import parsed_identity, parsed_source
 from backend.repositories.source_access import accessible_source
 from backend.schemas.agent import (
     DraftEmail,
+    DraftGitHubComment,
+    DraftSlackMessage,
     Finish,
     Material,
     PrepareFile,
@@ -117,8 +119,24 @@ BOARD_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
 }
 
 
+# Outbox tools beyond email, offered only to the communicator role and only when the server enables posting.
+OUTBOX_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
+    "draft_slack_message": (
+        DraftSlackMessage,
+        "Prepare a Slack message for a selected channel, optionally as a thread reply (thread_ts). The owner "
+        "reviews and posts it. Cite evidence_ids used.",
+    ),
+    "draft_github_comment": (
+        DraftGitHubComment,
+        "Prepare a comment on an issue or pull request in a selected repository. The owner reviews and posts "
+        "it. Cite evidence_ids used.",
+    ),
+}
+ROLE_TOOL_MODELS = {**BOARD_TOOL_MODELS, **OUTBOX_TOOL_MODELS}
+
+
 def tool_model(name: str) -> tuple[type[BaseModel], str] | None:
-    return TOOL_MODELS.get(name) or BOARD_TOOL_MODELS.get(name)
+    return TOOL_MODELS.get(name) or ROLE_TOOL_MODELS.get(name)
 
 
 # Tools that need a captured connection of one of these providers; others are always offered.
@@ -128,6 +146,8 @@ PROVIDER_TOOLS: dict[str, frozenset[str]] = {
     "github_status": frozenset({"github"}),
     "prepare_file": frozenset({"google_drive", "github"}),
     "draft_email": frozenset({"gmail"}),
+    "draft_slack_message": frozenset({"slack"}),
+    "draft_github_comment": frozenset({"github"}),
 }
 
 
@@ -142,7 +162,7 @@ def tool_definitions(
     `providers=None` keeps the full list for callers that do not know the run's connections. `allowed=None` is the
     assistant's list; a role allowlist narrows it and is the only way board tools are offered.
     """
-    candidates = {**TOOL_MODELS, **BOARD_TOOL_MODELS} if allowed is not None else TOOL_MODELS
+    candidates = {**TOOL_MODELS, **ROLE_TOOL_MODELS} if allowed is not None else TOOL_MODELS
     return [
         {"type": "function", "name": name, "description": description, "parameters": model.model_json_schema()}
         for name, (model, description) in candidates.items()

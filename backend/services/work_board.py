@@ -25,10 +25,10 @@ from backend.schemas.work import (
     ListWorkItems,
     ProposeWorkItem,
     SourceRef,
-    WorkEventView,
     WorkItemCreate,
     WorkItemDetail,
     WorkItemView,
+    WorkLogView,
     WorkRunView,
 )
 from backend.services.access import owner_id
@@ -225,7 +225,7 @@ async def detail(db: AsyncSession, item: WorkItem) -> WorkItemDetail:
     return WorkItemDetail(
         **base.model_dump(),
         events=[
-            WorkEventView(
+            WorkLogView(
                 id=event.id,
                 actor=event.actor,
                 event=event.event,
@@ -240,6 +240,19 @@ async def detail(db: AsyncSession, item: WorkItem) -> WorkItemDetail:
             for run in runs
         ],
     )
+
+
+async def research_findings(db: AsyncSession, item: WorkItem) -> list[dict[str, object]]:
+    events = await db.scalars(
+        select(WorkItemEvent)
+        .where(
+            WorkItemEvent.work_item_id == item.id,
+            WorkItemEvent.owner_id == item.owner_id,
+            WorkItemEvent.event == "research",
+        )
+        .order_by(WorkItemEvent.created_at)
+    )
+    return [event.details for event in events]
 
 
 # Board tools for role agents. They run inside `dispatch`, after the role allowlist check.
@@ -351,6 +364,14 @@ async def propose(ctx: Context, args: ProposeWorkItem) -> dict[str, object]:
 
 
 async def run_finished(db: AsyncSession, run: AgentRun) -> None:
+    if run.role == "communicator" and run.work_item_id is not None:
+        item = await db.scalar(
+            select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id)
+        )
+        if item is not None:
+            answer = Finish.model_validate(run.answer) if run.answer else None
+            await log(db, item, "communicator", "drafts", {"answer": answer.answer[:2000] if answer else ""}, run.id)
+        return
     if run.role != "researcher" or run.work_item_id is None:
         return
     item = await db.scalar(
