@@ -2,19 +2,45 @@
 
 import asyncio
 import hashlib
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError, EnvelopeFactory, records
 from backend.db.models import ConnectorAccount, ConnectorResource, KnowledgeSource
 from backend.schemas.connectors import Provider, RawSourceEnvelope, Resource
 from backend.services.uploads import discard_upload, save_upload
+
+logger = logging.getLogger(__name__)
+DISCARD_AFTER_COMMIT = "connector_discard_after_commit"
+REMOVED_MESSAGE = "Removed from the connected app; its stored text and vectors were deleted."
+# Kinds whose provider version covers everything the envelope carries, and whose access is
+# decided by the verified selection root. An unchanged version needs no refetch.
+VERSION_SKIPPABLE_KINDS = frozenset({"slack_message"})
+
+
+@event.listens_for(Session, "after_commit")
+def _discard_removed_files(session: Session) -> None:
+    """Delete stored bytes of removed sources only once their removal has committed."""
+    root = get_settings().upload_dir.resolve()
+    for path in session.info.pop(DISCARD_AFTER_COMMIT, set()):
+        try:
+            if not path.is_symlink() and path.resolve().is_relative_to(root) and path.exists():
+                discard_upload(path)
+        except OSError:
+            logger.warning("Removed source file could not be deleted; it is no longer referenced")
+
+
+@event.listens_for(Session, "after_rollback")
+def _keep_files_after_rollback(session: Session) -> None:
+    session.info.pop(DISCARD_AFTER_COMMIT, None)
 
 
 def asset_path(reference: str) -> Path:
@@ -215,8 +241,54 @@ async def refresh_artifact_permissions(db: AsyncSession, source_id: UUID, contex
         await persist_result(db, source_id, result)
 
 
+async def descendants(db: AsyncSession, account_id: object, identifiers: list[str]) -> set[str]:
+    """Return the identifiers plus every resource below them in the provider hierarchy."""
+    if not identifiers:
+        return set()
+    rows = list(
+        await db.execute(
+            select(ConnectorResource.external_id, ConnectorResource.external_parent_id).where(
+                ConnectorResource.account_id == account_id
+            )
+        )
+    )
+    found = set(identifiers)
+    while True:
+        children = {external for external, parent in rows if parent in found} - found
+        if not children:
+            return found
+        found.update(children)
+
+
+async def purge(db: AsyncSession, source_ids: list[UUID]) -> None:
+    """Tombstone removed sources: keep the row (and its denial), delete text, passages and vectors.
+
+    Passage indexes cascade to passages, embeddings and embedding jobs. Clearing the pipeline
+    version makes a later re-appearance re-ingest from fresh provider bytes.
+    """
+    from backend.db.models import Document, IngestionArtifact, PassageIndex  # noqa: PLC0415
+
+    if not source_ids:
+        return
+    await db.execute(delete(PassageIndex).where(PassageIndex.source_id.in_(source_ids)))
+    await db.execute(delete(Document).where(Document.source_id.in_(source_ids)))
+    await db.execute(delete(IngestionArtifact).where(IngestionArtifact.source_id.in_(source_ids)))
+    paths: set[Path] = db.sync_session.info.setdefault(DISCARD_AFTER_COMMIT, set())
+    for source in await db.scalars(select(KnowledgeSource).where(KnowledgeSource.id.in_(source_ids))):
+        if source.path:
+            paths.add(Path(source.path))
+        metadata = {
+            key: value
+            for key, value in source.ingestion_metadata.items()
+            if key not in {"pipeline_contract_version", "parsed_blocks", "profile", "registration"}
+        }
+        source.ingestion_metadata = {**metadata, "removed_at": datetime.now(UTC).isoformat()}
+        source.path, source.error_message = None, REMOVED_MESSAGE
+        source.embedding_status, source.embedding_error = "not_configured", None
+
+
 async def remove(db: AsyncSession, account_id: object, identifiers: list[str]) -> int:
-    """Remove a resource and its descendants without leaking stale chunks into retrieval."""
+    """Remove a resource and its descendants; deny access first, then purge their content."""
     resources = list(await db.scalars(select(ConnectorResource).where(ConnectorResource.account_id == account_id)))
     removed = set(identifiers)
     while True:
@@ -236,4 +308,51 @@ async def remove(db: AsyncSession, account_id: object, identifiers: list[str]) -
             .where(KnowledgeSource.id.in_(ids))
             .values(is_active=False, access_expires_at=datetime.now(UTC))
         )
+        await purge(db, ids)
     return len(ids)
+
+
+async def touch_unchanged(db: AsyncSession, account: ConnectorAccount, resource: Resource) -> bool:
+    """Confirm an unchanged, already-ingested item and its descendants without refetching it."""
+    if resource.kind not in VERSION_SKIPPABLE_KINDS or not resource.version:
+        return False
+    row = await db.scalar(
+        select(ConnectorResource).where(
+            ConnectorResource.account_id == account.id,
+            ConnectorResource.external_id == resource.id,
+            ConnectorResource.external_version == resource.version,
+            ConnectorResource.removed_at.is_(None),
+        )
+    )
+    source = await db.get(KnowledgeSource, row.source_id) if row and row.source_id else None
+    if (
+        row is None
+        or source is None
+        or not source.is_active
+        or source.status == "failed"
+        or source.ingestion_metadata.get("pipeline_contract_version") != 3
+    ):
+        return False
+    now = datetime.now(UTC)
+    # Replies and files hang below the message; a reconciliation must see them as present too.
+    family = await descendants(db, account.id, [resource.id])
+    touched = list(
+        await db.scalars(
+            select(ConnectorResource).where(
+                ConnectorResource.account_id == account.id,
+                ConnectorResource.external_id.in_(family),
+                ConnectorResource.removed_at.is_(None),
+            )
+        )
+    )
+    for item in touched:
+        item.last_seen_at = now
+    await db.execute(
+        update(KnowledgeSource)
+        .where(
+            KnowledgeSource.id.in_([item.source_id for item in touched if item.source_id]),
+            KnowledgeSource.is_active.is_(True),
+        )
+        .values(access_expires_at=now + timedelta(seconds=get_settings().connectors.acl_ttl_seconds))
+    )
+    return True

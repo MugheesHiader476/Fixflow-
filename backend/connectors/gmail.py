@@ -135,6 +135,7 @@ class GmailConnector(OAuthConnector):
             raise
         changed: dict[str, Resource] = {}
         deleted: set[str] = set()
+        selected = set(selection.resource_ids)
         for entry in records(result.get("history", [])):
             for change_type in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
                 for item in records(entry.get(change_type, [])):
@@ -142,6 +143,8 @@ class GmailConnector(OAuthConnector):
                     identifier = string(message["id"])
                     if change_type == "messagesDeleted":
                         deleted.add(identifier)
+                    elif not self.relevant_change(change_type, item, message, selected):
+                        continue
                     else:
                         changed[identifier] = Resource(
                             id=identifier, name=identifier, kind="email_message", parent_id=string(message["threadId"])
@@ -293,6 +296,21 @@ class GmailConnector(OAuthConnector):
             ],
             followups=followups,
         )
+
+    @staticmethod
+    def relevant_change(
+        change_type: str, item: dict[str, object], message: dict[str, object], selected: set[str]
+    ) -> bool:
+        """Skip history records that cannot touch a selected label, before fetching the message.
+
+        A record without label information is kept. A removed selected label is kept so the fetch
+        can drop the message from the index; a deleted message is always handled.
+        """
+        if "labelIds" not in message:
+            return True
+        if set(strings(message.get("labelIds", []))) & selected:
+            return True
+        return change_type == "labelsRemoved" and bool(set(strings(item.get("labelIds", []))) & selected)
 
     @staticmethod
     def selected_message(message: dict[str, object], selection: Selection) -> bool:

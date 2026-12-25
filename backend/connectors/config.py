@@ -29,11 +29,22 @@ class ConnectorConfig(Contract):
     max_response_bytes: int = Field(default=50 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
     page_size: int = Field(default=25, ge=1, le=100)
     reconciliation_seconds: int = Field(default=86400, ge=60, le=86400)
-    polling_seconds: int = Field(default=300, ge=30, le=3600)
+    polling_seconds: int = Field(default=120, ge=30, le=3600)
     acl_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     max_sync_resources: int = Field(default=100000, ge=1, le=1000000)
     max_retries: int = Field(default=3, ge=0, le=10)
     slack_history_interval_seconds: int = Field(default=60, ge=1, le=3600)
+    # Slack caps conversations.history/replies at 15 messages per call for non-Marketplace apps.
+    # Internal (single-workspace) apps keep the higher limit and can raise this.
+    slack_history_page_size: int = Field(default=15, ge=1, le=999)
+    # Each incremental Slack poll re-reads this recent window so edits and new replies are caught
+    # even without the Events API. Unchanged messages are skipped by version without extra calls.
+    slack_recent_window_seconds: int = Field(default=21600, ge=0, le=604800)
+    # A full Slack re-scan is rate-limited to one history call per interval, so it runs less often.
+    slack_reconciliation_seconds: int = Field(default=604800, ge=3600, le=2592000)
+    # Sync jobs for different connections run side by side; each job is still one step at a time.
+    # Each running step holds up to two database connections; the worker caps this to the pool.
+    sync_workers: int = Field(default=2, ge=1, le=32)
     user_actions_per_minute: int = Field(default=30, ge=1, le=1000)
 
     @field_validator(

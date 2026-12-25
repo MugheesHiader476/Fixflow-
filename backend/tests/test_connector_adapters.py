@@ -408,6 +408,9 @@ async def test_github_incremental_run_refreshes_and_pins_the_branch_head(isolate
             return httpx.Response(200, json={"commit": {"sha": "new-head"}})
         if request.url.path.endswith("/git/trees/new-head"):
             return httpx.Response(200, json={"tree": [{"type": "blob", "path": "current.py", "sha": "new-blob"}]})
+        if "/compare/" in request.url.path:
+            # A force push: the old head is not an ancestor, so only a full tree listing is safe.
+            return httpx.Response(200, json={"status": "diverged", "files": []})
         raise AssertionError(request.url.path)
 
     connector = GitHubConnector(isolated, account("github"), ProviderHttp(isolated, httpx.MockTransport(respond)))

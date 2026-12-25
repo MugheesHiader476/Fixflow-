@@ -92,6 +92,13 @@ async def ingest_source(source_id: UUID) -> None:
             )
             if result.canonical.source.sha256 != source.file_hash:
                 raise ValueError("The uploaded document changed after registration.")
+            # A connector may remove or deny the source while it parses. Lock the row so a removal
+            # either waits for this commit (and then purges it) or is seen here and nothing is stored.
+            still_active = await session.scalar(
+                select(KnowledgeSource.is_active).where(KnowledgeSource.id == source_id).with_for_update()
+            )
+            if not still_active:
+                return
             await persist_result(session, source_id, result)
             source.ingestion_metadata = {
                 **source.ingestion_metadata,

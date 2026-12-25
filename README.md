@@ -35,15 +35,15 @@ flowchart LR
   Worker --> Inspection[Inspection + native / layout / optional OCR]
   Inspection --> Quality[Quality checks + canonical validation]
   Quality --> Storage[Canonical JSONB artifact + whole-document projection]
-  Storage --> OptIn[Explicit source + project assignment]
+  Storage --> OptIn[Automatic workspace index or explicit project]
   OptIn --> Passages[Structure-aware passages + lexical search]
   Passages --> EmbeddingJobs[Optional durable embedding batches]
   EmbeddingJobs --> Vectors[pgvector + atomic source activation]
   Passages --> Evidence[Lexical / RRF hybrid evidence]
   Vectors --> Evidence
-  Evidence --> Grok[Grok bounded function loop]
-  Connectors --> Grok
-  Grok --> Actions[Authorized Gmail outbox / private file tickets]
+  Evidence --> Chat[Bounded tool loop: Groq by default, or xAI]
+  Connectors --> Chat
+  Chat --> Actions[Authorized Gmail outbox / private file tickets]
   Evidence --> Answer[Optional single cited answer call]
 ```
 
@@ -51,7 +51,7 @@ Account ownership, connector permissions/leases, raw uploads, persistent parsing
 
 ## Workspace chat
 
-Use **Ask your workspace** on the home page. Enter a question and press Enter or Send. Shift+Enter adds a newline. Authorized app selections and parsed uploads are included automatically; there is no per-message project or app switch. Open **Conversation History** to resume a chat, or **New chat** to start another. Questions and consulted source excerpts are sent to xAI. Selected resources, bounded search pages and last verified permissions determine coverage; an answer is not proof that every account item was reviewed.
+Use **Ask your workspace** on the home page. Enter a question and press Enter or Send. Shift+Enter adds a newline. Authorized app selections and parsed uploads are included automatically; there is no per-message project or app switch. Open **Conversation History** to resume a chat, or **New chat** to start another. Questions and consulted source excerpts are sent to the configured chat provider (`GROK__PROVIDER`: Groq by default, or xAI). The `GROK__*` names are historical; they configure whichever of the two providers you choose. Selected resources, bounded search pages and last verified permissions determine coverage; an answer is not proof that every account item was reviewed.
 
 Set backend-only `GROK__PROVIDER=groq`, `GROK__API_KEY` (free key from console.groq.com) and `GROK__MODEL=qwen/qwen3.8-27b`, or `GROK__PROVIDER=xai` with a funded xAI key and model. Missing keys and provider denials produce an explicit failure without an alternate provider; free-tier token-per-minute limits (HTTP 429) pause the run and resume it within the run deadline. Embeddings use local Ollama (`EMBEDDINGS__URL`, `EMBEDDINGS__MODEL=nomic-embed-text`); `npm run dev:local` starts a project Ollama on 127.0.0.1:11435. The prompt and security policy retains versioned instructions, credential-egress checks, continuous tool/output validation and PostgreSQL quotas. Clerk handles sign-in and credential lockout.
 
@@ -64,6 +64,41 @@ New chat messages have no email action authority. Existing run/action APIs and h
 3. Connect the app, approve the provider consent, then **Configure resources**. Save the labels, folders/files, repositories or channels that chat can read. Saving starts durable synchronization automatically. Empty selections grant chat no account content. **Reconnect** refreshes authorization; **Check connection** tests native access.
 4. Check **Knowledge Sources** for parsed snapshots. Ask a question about selected data in chat, open the cited sources, then ask a follow-up. Native reads can fetch selected resources while background synchronization continues. Slack limits may delay large histories.
 5. For a repeatable check, upload a small note containing a distinctive fact, wait for **Parsed**, ask about that fact and inspect the quotation. A disconnected or unselected app must not contribute fresh evidence.
+
+### How connected apps stay fresh
+
+Every change in a selected Gmail label, Drive folder or shared drive, GitHub repository or Slack channel flows through the same path: the sync worker fetches the changed item, re-registers it, the parsing worker re-parses it, the automatic `workspace` passage index is rebuilt and, with `EMBEDDINGS__AUTO_EMBED=true` (the default), the embedding worker re-embeds only the changed passages. Nothing has to be re-indexed by hand.
+
+| App | How changes are found | Deletes and edits |
+| --- | --- | --- |
+| Gmail | History API from the last `historyId` (only records that touch a selected label are fetched). An expired history ID falls back to a full re-scan. Pub/Sub push wakes it early. | Deleted messages and removed labels are purged. |
+| Google Drive | Changes API per feed (My Drive and each selected shared drive). A folder that moves into the selection is listed on its own; renames and moves inside the selection need no re-scan. Drive push channels wake it early. | Trashed, removed or unshared files are purged. A folder that leaves the selection triggers a full re-scan so its contents are removed. |
+| GitHub | Issues and commits use `since`; pull requests stop at the last update; code uses the compare API for fast-forward pushes (up to 300 files) and a full tree listing otherwise. Webhooks (push, issues, pull requests, releases) wake it early. | Removed and renamed files are purged on the next push. |
+| Slack | New messages after the last poll, plus a re-read of the last `CONNECTORS__SLACK_RECENT_WINDOW_SECONDS` (6 hours) so edits and new replies are caught without events. Unchanged messages are skipped by version. Events API delivers edits, deletes and replies at once. | Deleted messages arrive through events; anything older is found by the weekly full re-scan. |
+
+Without push events, each connection is polled every `CONNECTORS__POLLING_SECONDS` (120 by default). A full re-scan runs every `CONNECTORS__RECONCILIATION_SECONDS` (1 day), or every `CONNECTORS__SLACK_RECONCILIATION_SECONDS` (7 days) for Slack. `CONNECTORS__SYNC_WORKERS` (2) connections sync side by side; each running step holds up to two database connections, so the worker never runs more than `DB_POOL_SIZE` + `DB_MAX_OVERFLOW` leaves room for.
+
+Access to connected content is a lease (`CONNECTORS__ACL_TTL_SECONDS`, 1 hour) renewed after each verified sync. Renewal is per item: one item that fails to sync keeps its earlier expiry, and every other item is renewed. A scan that runs longer than a quarter of the lease renews items while it runs, so a long Drive or Slack re-scan no longer makes a whole app disappear from search. When an item is deleted or leaves the selection, its parsed text, passages, vectors and stored file are deleted; a small tombstone row keeps its access denied. If the item comes back, it is fetched and indexed again from scratch.
+
+Slack limits apps that are not in the Slack Marketplace to one `conversations.history` call per minute and 15 messages per call. If your Slack app is an internal app for your own workspace, raise `CONNECTORS__SLACK_HISTORY_PAGE_SIZE` (up to 999) and lower `CONNECTORS__SLACK_HISTORY_INTERVAL_SECONDS`.
+
+#### Turning on push events (optional)
+
+Polling needs no public address. Push events make changes appear within seconds, but every provider must reach FixFlow over public HTTPS, so they stay off until you set `CONNECTORS__EVENTS_ENABLED=true`. A tunnel works for local testing on Windows, for example Cloudflare's quick tunnel in PowerShell:
+
+```powershell
+winget install --id Cloudflare.cloudflared
+cloudflared tunnel --url https://localhost:3000 --no-tls-verify
+```
+
+Use the printed `https://….trycloudflare.com` origin as `CONNECTORS__PUBLIC_URL` and add it to `FRONTEND_ORIGINS`, then `docker compose up -d`. OAuth callback URLs follow the public URL, so register the new callbacks too. A quick tunnel's address changes on each start; use a named tunnel or a real domain for anything lasting.
+
+- **GitHub:** in the GitHub App settings, set the webhook URL to `<public URL>/api/connectors/events/github`, set a secret and put the same value in `CONNECTORS__GITHUB_WEBHOOK_SECRET`. Subscribe to Push, Issues, Pull request, Release, Installation and Installation repositories.
+- **Slack:** in Event Subscriptions, set the request URL to `<public URL>/api/connectors/events/slack` (`CONNECTORS__SLACK_SIGNING_SECRET` must be set). Subscribe to user events `message.channels`, `message.groups`, `channel_deleted`, `group_deleted`, `member_left_channel`, `file_deleted`, `file_unshared`, and to `app_uninstalled` and `tokens_revoked`.
+- **Gmail:** create a Pub/Sub topic, grant `gmail-api-push@system.gserviceaccount.com` publish rights on it, and add a push subscription to `<public URL>/api/connectors/events/gmail` with authentication by a service account whose audience is that same URL. Set `CONNECTORS__GMAIL_PUBSUB_TOPIC` (`projects/<project>/topics/<topic>`) and `CONNECTORS__GMAIL_PUBSUB_SERVICE_ACCOUNT`. FixFlow renews the Gmail watch automatically.
+- **Google Drive:** nothing to register. FixFlow opens and renews Drive change channels itself once events are on and the public URL is HTTPS.
+
+If a provider cannot set up notifications, the connection shows a warning and keeps polling.
 
 The local preflight checks configuration and schema only: `myenev/bin/python -m scripts.check_launch`. A successful preflight does not establish live consent, credits, model answer quality or commercial launch approval. A commercial launch still needs production Clerk keys, provider consent/publication approvals for the advertised audience, domain/TLS, privacy/retention terms and backup/restore verification. Google test-mode consent is not production verification.
 
