@@ -411,7 +411,7 @@ async def generate_with_chat(
 ) -> tuple[AnswerDraft, int | None, int | None]:
     """One forced `grounded_answer` tool call through the configured chat provider; no retries or repair calls."""
     data = prompt_data(request, evidence)
-    tool = {
+    tool: dict[str, object] = {
         "type": "function",
         "name": "grounded_answer",
         "description": "Return the grounded answer: claims with exact quotes from the evidence, and limitations.",
