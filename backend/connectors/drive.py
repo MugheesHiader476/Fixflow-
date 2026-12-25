@@ -232,8 +232,8 @@ class GoogleDriveConnector(OAuthConnector):
             # Query syntax is constructed only from validated IDs, never raw user query text.
             "q": f"trashed=false and '{current}' in parents",
         }
-        if state.get("subtree_token"):
-            params["pageToken"] = string(state["subtree_token"])
+        if state.get("subtree_page"):
+            params["pageToken"] = string(state["subtree_page"])
         result = await self.get("/files", params)
         refs = [file_resource(file) for file in records(result.get("files", []))]
         children = [drive_id(ref.id) for ref in refs if ref.kind == "folder" and drive_id(ref.id) not in folders]
@@ -250,7 +250,7 @@ class GoogleDriveConnector(OAuthConnector):
                 **checkpoint,
                 "feed_index": state.get("feed_index", 0),
                 "subtree": remaining,
-                "subtree_token": token or "",
+                "subtree_page": token or "",
             },
             checkpoint=checkpoint,
             complete=not remaining and number(state.get("feed_index", 0)) >= len(feeds),
@@ -337,7 +337,7 @@ class GoogleDriveConnector(OAuthConnector):
         return SyncPage(
             resources=refs,
             deleted_ids=removed,
-            next_state={**checkpoint, "feed_index": next_index, "subtree": entered, "subtree_token": ""},
+            next_state={**checkpoint, "feed_index": next_index, "subtree": entered, "subtree_page": ""},
             checkpoint=checkpoint,
             complete=next_index >= len(feeds) and not entered,
         )
