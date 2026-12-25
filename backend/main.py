@@ -21,6 +21,7 @@ from backend.api.connectors import router as connector_router
 from backend.api.evidence import router as evidence_router
 from backend.api.middleware import RequestGuardMiddleware
 from backend.api.routes import router
+from backend.api.work import router as work_router
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError
 from backend.db.session import close_database
@@ -31,6 +32,7 @@ from backend.services.embeddings import embedding_worker
 from backend.services.ingestion import ingestion_worker
 from backend.services.logging_security import protect_access_logs
 from backend.services.readiness import database_readiness
+from backend.services.work_agents import scheduler as work_scheduler
 
 logger = logging.getLogger(__name__)
 protect_access_logs()
@@ -56,6 +58,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     embeddings = asyncio.create_task(embedding_worker(), name="evidence-embeddings")
     agents = asyncio.create_task(agent_worker(), name="workspace-agents")
     maintenance = asyncio.create_task(rebuild_stale_indexes(), name="passage-index-maintenance")
+    board = asyncio.create_task(work_scheduler(), name="work-board-scheduler")
     try:
         yield
     finally:
@@ -64,6 +67,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         embeddings.cancel()
         agents.cancel()
         maintenance.cancel()
+        board.cancel()
+        with suppress(asyncio.CancelledError):
+            await board
         with suppress(asyncio.CancelledError):
             await maintenance
         with suppress(asyncio.CancelledError):
@@ -167,6 +173,7 @@ app.include_router(connector_router, prefix="/api")
 app.include_router(evidence_router, prefix="/api")
 app.include_router(agent_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
+app.include_router(work_router, prefix="/api")
 app.include_router(events_router)
 
 

@@ -36,6 +36,7 @@ from backend.schemas.agent import (
 from backend.schemas.connectors import Provider, Selection
 from backend.schemas.evidence import EvidenceRequest
 from backend.schemas.pipeline import Contract, digest
+from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.services import evidence
 from backend.services.connector_sources import asset_path, discard_unreferenced, register, reusable_file
 from backend.services.ingestion import IngestionError, ingest_source
@@ -102,6 +103,24 @@ TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
 }
 
 
+# Work board tools, offered only to roles whose allowlist names them (backend/services/agent_roles.py).
+BOARD_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
+    "list_work_items": (
+        ListWorkItems,
+        "List the owner's open work items (id, title, kind, status, priority) to avoid proposing duplicates.",
+    ),
+    "propose_work_item": (
+        ProposeWorkItem,
+        "Propose one work item for the owner to accept or reject. Write the task in your own words and cite "
+        "the evidence_ids it rests on. Proposals never act outside the board.",
+    ),
+}
+
+
+def tool_model(name: str) -> tuple[type[BaseModel], str] | None:
+    return TOOL_MODELS.get(name) or BOARD_TOOL_MODELS.get(name)
+
+
 # Tools that need a captured connection of one of these providers; others are always offered.
 PROVIDER_TOOLS: dict[str, frozenset[str]] = {
     "search_provider": frozenset({"gmail", "google_drive", "github", "slack"}),
@@ -114,16 +133,21 @@ PROVIDER_TOOLS: dict[str, frozenset[str]] = {
 
 @lru_cache(maxsize=64)
 def tool_definitions(
-    email_enabled: bool = False, providers: frozenset[str] | None = None
+    email_enabled: bool = False,
+    providers: frozenset[str] | None = None,
+    allowed: frozenset[str] | None = None,
 ) -> list[dict[str, object]]:
     """Offer only usable tools: unusable schemas waste the model's bounded context on every step.
 
-    `providers=None` keeps the full list for callers that do not know the run's connections.
+    `providers=None` keeps the full list for callers that do not know the run's connections. `allowed=None` is the
+    assistant's list; a role allowlist narrows it and is the only way board tools are offered.
     """
+    candidates = {**TOOL_MODELS, **BOARD_TOOL_MODELS} if allowed is not None else TOOL_MODELS
     return [
         {"type": "function", "name": name, "description": description, "parameters": model.model_json_schema()}
-        for name, (model, description) in TOOL_MODELS.items()
-        if (email_enabled or name != "draft_email")
+        for name, (model, description) in candidates.items()
+        if (allowed is None or name in allowed)
+        and (email_enabled or name != "draft_email")
         and (providers is None or name not in PROVIDER_TOOLS or bool(PROVIDER_TOOLS[name] & providers))
     ]
 
@@ -135,6 +159,8 @@ class Context:
     request: RunRequest
     scope: dict[str, object]
     materials: list[Material]
+    role: str = "assistant"
+    work_item_id: UUID | None = None
 
     def accounts(self) -> list[dict[str, object]]:
         return records(self.scope.get("accounts", []))

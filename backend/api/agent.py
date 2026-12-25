@@ -28,7 +28,10 @@ async def create(payload: RunRequest, db: Database) -> RunView:
 async def history(db: Database) -> list[RunView]:
     runs = list(
         await db.scalars(
-            select(AgentRun).where(AgentRun.owner_id == owner_id(db)).order_by(AgentRun.created_at.desc()).limit(20)
+            select(AgentRun)
+            .where(AgentRun.owner_id == owner_id(db), AgentRun.role == "assistant")
+            .order_by(AgentRun.created_at.desc())
+            .limit(20)
         )
     )
     return [await agent.view(db, run) for run in runs]

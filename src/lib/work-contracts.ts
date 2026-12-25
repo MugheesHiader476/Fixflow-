@@ -1,0 +1,44 @@
+import type { WorkStatus } from "./work";
+
+const STATUSES: WorkStatus[] = ["proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected"];
+const KINDS = ["bug", "feature", "question", "followup"];
+const RUN_STATUSES = ["queued", "running", "completed", "failed", "cancelled"];
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function text(value: unknown): value is string { return typeof value === "string"; }
+function optionalText(value: unknown): boolean { return value === null || text(value); }
+function strings(value: unknown): boolean { return Array.isArray(value) && value.every(text); }
+
+function sourceRef(value: unknown): boolean {
+  return record(value) && text(value.evidence_id) && text(value.title)
+    && optionalText(value.provider ?? null) && optionalText(value.account_id ?? null);
+}
+function item(value: unknown): value is Record<string, unknown> {
+  return record(value) && text(value.id) && text(value.title) && text(value.summary)
+    && STATUSES.includes(value.status as WorkStatus) && KINDS.includes(String(value.kind))
+    && typeof value.priority === "number" && Number.isInteger(value.priority) && value.priority >= 1 && value.priority <= 4
+    && strings(value.acceptance_criteria) && Array.isArray(value.source_refs) && value.source_refs.every(sourceRef)
+    && ["user", "pm"].includes(String(value.created_by)) && text(value.created_at) && text(value.updated_at);
+}
+function event(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.actor) && text(value.event)
+    && optionalText(value.run_id) && record(value.details) && text(value.created_at);
+}
+function run(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.role) && RUN_STATUSES.includes(String(value.status))
+    && optionalText(value.error) && text(value.created_at);
+}
+function detail(value: unknown): boolean {
+  return item(value) && Array.isArray(value.events) && value.events.every(event)
+    && Array.isArray(value.runs) && value.runs.every(run);
+}
+
+export function validWorkResponse(path: string, value: unknown): boolean {
+  if (path === "/api/work-items" || path === "/api/work-items/closed") {
+    // GET lists items; POST creates one and returns its detail.
+    return Array.isArray(value) ? value.length <= 200 && value.every(item) : detail(value);
+  }
+  return detail(value);
+}

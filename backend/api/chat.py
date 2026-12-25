@@ -27,7 +27,10 @@ async def send(payload: ChatRequest, db: Database) -> RunView:
 @router.get("", response_model=list[RunView])
 async def history(db: Database) -> list[RunView]:
     messages = await db.scalars(
-        select(AgentRun).where(AgentRun.owner_id == owner_id(db)).order_by(AgentRun.created_at.desc()).limit(20)
+        select(AgentRun)
+        .where(AgentRun.owner_id == owner_id(db), AgentRun.role == "assistant")
+        .order_by(AgentRun.created_at.desc())
+        .limit(20)
     )
     return [await agent.view(db, message) for message in messages]
 
