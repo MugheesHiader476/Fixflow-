@@ -34,13 +34,13 @@ from backend.schemas.agent import (
 )
 from backend.schemas.connectors import Selection
 from backend.schemas.pipeline import digest
-from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
 from backend.schemas.work import ListWorkItems, ProposeWorkItem
+from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
 from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
 from backend.services import agent_actions, agent_files, grok, work_board
-from backend.services.agent_roles import BOARD_TOOLS, instructions, profile, step_limit
 from backend.services.access import owner_id
+from backend.services.agent_roles import BOARD_TOOLS, instructions, profile, step_limit
 from backend.services.workspace_tools import (
     ACTIVE,
     Context,
@@ -382,8 +382,8 @@ async def cancel(db: AsyncSession, run: AgentRun) -> None:
 
 async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
     name = string(call["name"])
-    entry = tool_model(name)
-    if entry is None:
+    spec = tool_model(name)
+    if spec is None:
         raise ValueError("Unknown workspace tool")
     allowed = profile(ctx.role).tools
     if (allowed is None and name in BOARD_TOOLS) or (allowed is not None and name not in allowed):
@@ -391,7 +391,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
     if name == "draft_email" and not ctx.request.email_enabled:
         raise PolicyViolation("Email actions were not authorized for this workflow")
     try:
-        args = entry[0].model_validate_json(string(call["arguments"]))
+        args = spec[0].model_validate_json(string(call["arguments"]))
     except ValidationError as error:
         # Correctable within the bounded step budget; never echo argument values.
         fields = sorted({".".join(map(str, item["loc"])) or "arguments" for item in error.errors()})[:8]

@@ -24,7 +24,7 @@ async def test_health(client: httpx.AsyncClient) -> None:
     assert health["database"] == "connected"
     assert health["pgvector"] == "available"
     assert health["schema"] == "ready"
-    assert health["revision"] == health["expected_revision"] == "0012"
+    assert health["revision"] == health["expected_revision"] == "0013"
     assert health["sources"] == health["documents"] == health["chunks"] == health["embedded_chunks"] == 0
     assert health["ai_generation"] == "removed"
 
@@ -219,6 +219,8 @@ async def test_titles_with_dots_and_readiness_counts(client: httpx.AsyncClient) 
 
 async def test_health_detects_migration_mismatch(client: httpx.AsyncClient) -> None:
     async with get_session_factory()() as db:
+        # Restore the real head afterwards; a stale hard-coded revision broke later migration tests.
+        head = await db.scalar(text("SELECT version_num FROM alembic_version"))
         await db.execute(text("UPDATE alembic_version SET version_num='old'"))
         await db.commit()
     try:
@@ -228,5 +230,5 @@ async def test_health_detects_migration_mismatch(client: httpx.AsyncClient) -> N
         assert response.json()["schema"] == "migration_required"
     finally:
         async with get_session_factory()() as db:
-            await db.execute(text("UPDATE alembic_version SET version_num='0010'"))
+            await db.execute(text("UPDATE alembic_version SET version_num=:head"), {"head": head})
             await db.commit()

@@ -29,9 +29,7 @@ def upgrade() -> None:
         sa.Column("acceptance_criteria", JSONB(), nullable=False, server_default="[]"),
         sa.Column("source_refs", JSONB(), nullable=False, server_default="[]"),
         sa.Column("created_by", sa.String(20), nullable=False),
-        sa.Column(
-            "created_by_run_id", sa.Uuid(), sa.ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
-        ),
+        sa.Column("created_by_run_id", sa.Uuid(), sa.ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True),
         sa.CheckConstraint(
             "status IN ('proposed','ready','in_progress','in_review','blocked','done','rejected')",
             name="ck_work_item_status",
@@ -53,9 +51,7 @@ def upgrade() -> None:
         "work_item_events",
         sa.Column("id", sa.Uuid(), primary_key=True),
         sa.Column("owner_id", sa.String(200), nullable=False, server_default="__legacy__"),
-        sa.Column(
-            "work_item_id", sa.Uuid(), sa.ForeignKey("work_items.id", ondelete="CASCADE"), nullable=False
-        ),
+        sa.Column("work_item_id", sa.Uuid(), sa.ForeignKey("work_items.id", ondelete="CASCADE"), nullable=False),
         sa.Column("actor", sa.String(20), nullable=False),
         sa.Column("event", sa.String(30), nullable=False),
         sa.Column("run_id", sa.Uuid(), sa.ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True),
@@ -64,9 +60,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_work_item_events_owner_id", "work_item_events", ["owner_id"])
     op.create_index("ix_work_item_events_work_item_id", "work_item_events", ["work_item_id"])
-    op.add_column(
-        "agent_runs", sa.Column("role", sa.String(20), nullable=False, server_default="assistant")
-    )
+    op.add_column("agent_runs", sa.Column("role", sa.String(20), nullable=False, server_default="assistant"))
     op.add_column(
         "agent_runs",
         sa.Column("work_item_id", sa.Uuid(), sa.ForeignKey("work_items.id", ondelete="SET NULL"), nullable=True),

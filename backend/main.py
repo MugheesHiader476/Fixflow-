@@ -31,8 +31,8 @@ from backend.services.connector_sync import connector_worker
 from backend.services.embeddings import embedding_worker
 from backend.services.ingestion import ingestion_worker
 from backend.services.logging_security import protect_access_logs
-from backend.services.work_agents import scheduler as work_scheduler
 from backend.services.readiness import database_readiness
+from backend.services.work_agents import scheduler as work_scheduler
 
 logger = logging.getLogger(__name__)
 protect_access_logs()

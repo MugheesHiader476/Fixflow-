@@ -4,6 +4,7 @@ Grok and native providers are mocked by the `world` fixture from test_agent; the
 """
 
 import json
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
 import httpx
@@ -37,7 +38,7 @@ def evidence(messages: list[dict[str, object]]) -> list[str]:
     ]
 
 
-def proposal(title: str) -> object:
+def proposal(title: str) -> Callable[[list[dict[str, object]]], dict[str, object]]:
     def build(messages: list[dict[str, object]]) -> dict[str, object]:
         return {
             "title": title,
@@ -145,7 +146,12 @@ async def test_source_instructions_cannot_make_the_manager_send_or_invent_eviden
     async with get_session_factory()() as db:
         assert await db.scalar(select(func.count()).select_from(WorkItem)) == 0
     world.model_calls.clear()
-    send = {"account_id": str(world.accounts["gmail"]), "recipient": "a@example.test", "subject": "P", "body": "B"}
+    send: dict[str, object] = {
+        "account_id": str(world.accounts["gmail"]),
+        "recipient": "a@example.test",
+        "subject": "P",
+        "body": "B",
+    }
     world.plan = [("draft_email", send)]
     result = await complete(client, await triage(client))
     assert result.status == "failed" and not world.sent and not result.actions
@@ -180,7 +186,7 @@ async def test_owner_accepts_research_and_closes_an_item(client: httpx.AsyncClie
     invalid = await client.post(f"/api/work-items/{item['id']}/transition", json={"to": "in_progress"})
     assert invalid.status_code == 409
     done = await client.post(f"/api/work-items/{item['id']}/transition", json={"to": "done", "note": "Looks right"})
-    assert done.status_code == 200 and done.json()["status"] == "done"
+    assert done.status_code == 200 and done.json()["status"] == "done", done.text
     assert (await client.get("/api/work-items")).json() == []
     assert [entry["id"] for entry in (await client.get("/api/work-items/closed")).json()] == [item["id"]]
 

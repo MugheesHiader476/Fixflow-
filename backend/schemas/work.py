@@ -74,9 +74,7 @@ class ProposeWorkItem(Contract):
 class ListWorkItems(Contract):
     """Manager tool: open items on the board, to avoid proposing duplicates."""
 
-    include_closed: bool = Field(
-        default=False, description="Also list done and rejected items from the last 30 days"
-    )
+    include_closed: bool = Field(default=False, description="Also list done and rejected items from the last 30 days")
 
 
 class WorkItemCreate(Contract):

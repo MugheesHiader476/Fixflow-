@@ -146,6 +146,7 @@ async def transition(db: AsyncSession, item: WorkItem, to: str, note: str | None
     previous, item.status = item.status, to
     await log(db, item, "user", "transition", {"from": previous, "to": to, **({"note": note} if note else {})})
     await db.commit()
+    await db.refresh(item)  # updated_at is set by the database
     return item
 
 
@@ -409,7 +410,7 @@ async def reconcile_stopped_runs() -> int:
                 .limit(50)
             )
         )
-        for item, run in rows:
+        for _item, run in rows:
             if run.status == "completed":
                 await run_finished(db, run)
             else:
