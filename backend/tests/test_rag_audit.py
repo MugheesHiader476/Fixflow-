@@ -1,5 +1,6 @@
 """Regression tests for the RAG audit defects (RAG_AUDIT.md); each failed before its fix."""
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -7,6 +8,7 @@ from uuid import UUID
 import httpx
 import pytest
 
+from backend.config import get_settings
 from backend.db.session import get_session_factory
 from backend.processing.passages import build_passages, validate_passage
 from backend.processing.pipeline.runner import run_pipeline
@@ -243,3 +245,54 @@ def test_author_and_link_are_carried_from_provider_metadata(tmp_path: Path) -> N
     )
     assert issue[0].metadata["url"] == "https://github.com/northwind/app/issues/7"
     assert "github.com" not in issue[0].prefix
+
+
+@pytest.mark.anyio
+async def test_answer_endpoint_uses_the_configured_chat_provider(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D11: /api/evidence/answer only worked with a separate OpenAI key, even with Groq configured for chat."""
+    await indexed(client, "Payment testing is incomplete and blocks release.")
+    monkeypatch.setenv("GROK__PROVIDER", "groq")
+    monkeypatch.setenv("GROK__API_KEY", "test-only-not-real")
+    monkeypatch.setenv("GROK__MODEL", "qwen/qwen3.8-27b")
+    get_settings.cache_clear()
+    calls: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions"
+        evidence = json.loads(body["messages"][1]["content"])["evidence"]
+        draft = {
+            "status": "answered",
+            "claims": [
+                {
+                    "text": "Payment testing blocks release.",
+                    "citations": [{"passage_id": evidence[0]["id"], "quote": "Payment testing is incomplete"}],
+                }
+            ],
+            "limitations": [],
+        }
+        call = {"id": "c1", "type": "function", "function": {"name": "grounded_answer", "arguments": json.dumps(draft)}}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}}],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 60},
+            },
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        "backend.services.grok.httpx.AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    response = await client.post(
+        "/api/evidence/answer",
+        json={"question": "Why is payment testing blocking release?", "project": "Atlas", "synthesize": True},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "answered" and result["model"] == "qwen/qwen3.8-27b", result
+    assert len(calls) == 1 and result["input_tokens"] == 400
