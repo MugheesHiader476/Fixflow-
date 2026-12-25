@@ -2,11 +2,12 @@
 
 import asyncio
 import logging
+import math
 import re
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import case, delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
@@ -241,41 +242,92 @@ async def verified(db: AsyncSession, rows: list[EvidencePassage]) -> list[Passag
     return passages
 
 
+MAX_QUERY_LEXEMES = 16
+# A term matched only in the metadata prefix (source name, section, date) counts for half of a body match.
+PREFIX_ONLY_WEIGHT = 0.5
+RELATIVE_FLOOR = 0.3
+
+
+def tsquery_term(lexeme: str, weights: str = "") -> str:
+    """One quoted tsquery operand; the lexeme is data, never tsquery syntax."""
+    return "'" + lexeme.replace("\\", "\\\\").replace("'", "''") + "'" + (":" + weights if weights else "")
+
+
+async def query_lexemes(db: AsyncSession, question: str) -> list[str]:
+    """Stemmed, stopword-free query terms from PostgreSQL's own English configuration (the index's)."""
+    rows = await db.scalars(
+        select(func.unnest(func.tsvector_to_array(func.to_tsvector("english", question[:2000]))))
+    )
+    # tsvector_to_array is alphabetical; order by first appearance so a long question drops its trailing terms.
+    words = re.findall(r"\w+", question.lower())
+    result = sorted(
+        set(rows), key=lambda term: next((i for i, w in enumerate(words) if w.startswith(term)), len(words))
+    )
+    return result[:MAX_QUERY_LEXEMES]
+
+
 async def candidates(db: AsyncSession, request: EvidenceRequest) -> list[EvidenceHit]:
-    terms = list(dict.fromkeys(re.findall(r"[^\W_]+(?:_[^\W_]+)*", request.question.lower())))[:32]
-    if not terms:
+    """BM25-style lexical ranking over the owner's authorized passages.
+
+    Each stemmed query term is weighted by its inverse document frequency in the passages this request may read, so
+    rare, distinctive words ("pgvector", "Ayesha") outrank words every policy page shares ("decision", "team").
+    Stopwords never count. A term found only in the metadata prefix counts for half. `ts_rank_cd` (term proximity)
+    breaks ties.
+    """
+    lexemes = await query_lexemes(db, request.question)
+    if not lexemes:
         return []
-    # Bounded disjunction tolerates question words absent from the source; ranking
-    # prefers coverage/proximity. No raw SQL or user-supplied tsquery syntax.
-    query = func.websearch_to_tsquery("english", " OR ".join(terms))
-    rank = func.ts_rank_cd(EvidencePassage.search_text, query, 32)
-    body_match = func.to_tsvector("english", EvidencePassage.content).op("@@")(query)
+    matches = [EvidencePassage.search_text.op("@@")(func.to_tsquery("simple", tsquery_term(t))) for t in lexemes]
+    in_body = [EvidencePassage.search_text.op("@@")(func.to_tsquery("simple", tsquery_term(t, "A"))) for t in lexemes]
+    base = authorized(db, request).with_only_columns(func.count()).order_by(None)
+    statistics = (
+        await db.execute(
+            select(
+                base.correlate(None).scalar_subquery(),
+                *[base.where(match).correlate(None).scalar_subquery() for match in matches],
+            )
+        )
+    ).one()
+    total, frequencies = int(statistics[0] or 0), [int(value or 0) for value in statistics[1:]]
+    weights = {
+        lexeme: math.log(1 + (total - frequency + 0.5) / (frequency + 0.5))
+        for lexeme, frequency in zip(lexemes, frequencies, strict=True)
+    }
+    present = [i for i, frequency in enumerate(frequencies) if frequency]
+    if not present:
+        return []
+    # Terms no passage contains still count in the denominator: a question whose most distinctive word is absent
+    # everywhere ("parental") should score low, not look fully covered by its common words.
+    denominator = sum(weights.values())
+    coverage = sum(
+        (
+            case(
+                (in_body[i], literal(weights[lexemes[i]])),
+                (matches[i], literal(weights[lexemes[i]] * PREFIX_ONLY_WEIGHT)),
+                else_=literal(0.0),
+            )
+            for i in present
+        ),
+        literal(0.0),
+    ) / literal(denominator)
+    query = func.to_tsquery("simple", " | ".join(tsquery_term(lexemes[i]) for i in present))
+    proximity = func.ts_rank_cd(EvidencePassage.search_text, query, 32)
+    score = coverage + proximity * literal(0.1)
     result = await db.execute(
         authorized(db, request)
-        .add_columns(rank, body_match)
+        .add_columns(score)
         .where(EvidencePassage.search_text.op("@@")(query))
-        .order_by(rank.desc(), EvidencePassage.id)
+        .order_by(score.desc(), EvidencePassage.id)
         .limit(request.candidate_limit)
     )
     records = list(result)
-    rows = [row[0] for row in records]
-    ranks = {row[0].id: (float(row[1]), bool(row[2])) for row in records}
-    passages = await verified(db, rows)
-    hits: list[EvidenceHit] = []
-    by_source_name: list[EvidenceHit] = []
-    for p in passages:
-        coverage = len(set(terms) & set(re.findall(r"\w+", p.content.lower()))) / len(terms)
-        section_match = bool(set(terms) & set(re.findall(r"\w+", str(p.metadata.get("section", "")).lower())))
-        rank_value, matched_body = ranks[p.id]
-        # Keep stemming-only body matches; a shared Project prefix alone is not evidence.
-        if matched_body or coverage or section_match:
-            hits.append(EvidenceHit(passage=p, score=coverage + rank_value))
-        elif set(terms) & set(re.findall(r"[^\W_]+", str(p.metadata.get("source", "")).lower())):
-            # A file named on_call_rotation.csv is evidence for "on call" when nothing else matches.
-            by_source_name.append(EvidenceHit(passage=p, score=rank_value))
-    if not hits:
-        hits = by_source_name
+    ranks = {row[0].id: float(row[1]) for row in records}
+    passages = await verified(db, [row[0] for row in records])
+    hits = [EvidenceHit(passage=p, score=round(ranks[p.id], 6)) for p in passages]
     hits.sort(key=lambda hit: (-hit.score, hit.passage.id))
+    # Far weaker matches than the best one (a shared common word) only spend the evidence budget.
+    if hits:
+        hits = [hit for hit in hits if hit.score >= hits[0].score * RELATIVE_FLOOR]
     return [hit.model_copy(update={"lexical_rank": i + 1}) for i, hit in enumerate(hits)]
 
 
