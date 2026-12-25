@@ -404,8 +404,10 @@ class AgentRun(Owned, Timestamped, Base):
     error: Mapped[str | None] = mapped_column(String(300))
     # "assistant" is the owner's chat; other roles are agents working the board (backend/services/agent_roles.py).
     role: Mapped[str] = mapped_column(String(20), default="assistant", server_default="assistant")
+    # use_alter breaks the agent_runs <-> work_items reference cycle when SQLAlchemy sorts tables.
     work_item_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("work_items.id", ondelete="SET NULL"), index=True
+        ForeignKey("work_items.id", ondelete="SET NULL", use_alter=True, name="agent_runs_work_item_id_fkey"),
+        index=True,
     )
 
 

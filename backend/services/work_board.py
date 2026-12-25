@@ -341,7 +341,8 @@ async def propose(ctx: Context, args: ProposeWorkItem) -> dict[str, object]:
                 "message": "An open item with this title is already on the board; do not propose it again.",
             }
         item = await db.get(WorkItem, identifier)
-        assert item is not None
+        if item is None:
+            raise ConnectorError("unavailable", "The proposal could not be saved; try again")
         await log(db, item, "pm", "created", {"status": "proposed", "evidence": len(refs)}, ctx.run_id)
     return {"duplicate": False, "work_item_id": str(identifier), "status": "proposed"}
 
