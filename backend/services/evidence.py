@@ -171,20 +171,22 @@ async def search(
                 if added and hit.passage.kind != "slack":
                     break
 
-    def reading_order(hit: EvidenceHit) -> tuple[str, ...]:
+    def group(hit: EvidenceHit) -> tuple[str, ...]:
         p = hit.passage
         if p.kind == "slack":
-            return (
-                "slack",
-                str(p.metadata.get("connector_account_id")),
-                str(p.metadata.get("channel_id")),
-                str(p.metadata.get("thread_id")),
-                str(p.metadata.get("message_id")),
-                f"{p.ordinal:05d}",
-            )
-        return ("source", p.source_id, f"{p.ordinal:05d}")
+            return ("slack", str(p.metadata.get("connector_account_id")), str(p.metadata.get("channel_id")),
+                    str(p.metadata.get("thread_id")))
+        return ("source", p.source_id)
 
-    selected.sort(key=reading_order)
+    def within(hit: EvidenceHit) -> tuple[str, ...]:
+        p = hit.passage
+        return (str(p.metadata.get("message_id")), f"{p.ordinal:05d}") if p.kind == "slack" else (f"{p.ordinal:05d}",)
+
+    # Strongest source or thread first (models and readers weigh early evidence most), reading order inside it.
+    strength: dict[tuple[str, ...], float] = {}
+    for hit in selected:
+        strength[group(hit)] = max(strength.get(group(hit), 0.0), hit.score)
+    selected.sort(key=lambda hit: (-strength[group(hit)], group(hit), within(hit)))
     if not await repository.reauthorize(db, request, selected):
         selected = []
     warnings += [
