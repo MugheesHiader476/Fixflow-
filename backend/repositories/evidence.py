@@ -253,6 +253,7 @@ async def verified(db: AsyncSession, rows: list[EvidencePassage]) -> list[Passag
 MAX_QUERY_LEXEMES = 16
 # A term matched only in the metadata prefix (source name, section, date) counts for half of a body match.
 PREFIX_ONLY_WEIGHT = 0.5
+QUOTED_HISTORY_WEIGHT = 0.6
 RELATIVE_FLOOR = 0.3
 
 
@@ -279,8 +280,8 @@ async def candidates(db: AsyncSession, request: EvidenceRequest) -> list[Evidenc
 
     Each stemmed query term is weighted by its inverse document frequency in the passages this request may read, so
     rare, distinctive words ("pgvector", "Ayesha") outrank words every policy page shares ("decision", "team").
-    Stopwords never count. A term found only in the metadata prefix counts for half. `ts_rank_cd` (term proximity)
-    breaks ties.
+    Stopwords never count. A term found only in the metadata prefix counts for half; quoted email history counts
+    less than a message's own text. `ts_rank_cd` (term proximity) breaks ties.
     """
     lexemes = await query_lexemes(db, request.question)
     if not lexemes:
@@ -320,7 +321,8 @@ async def candidates(db: AsyncSession, request: EvidenceRequest) -> list[Evidenc
     ) / literal(denominator)
     query = func.to_tsquery("simple", " | ".join(tsquery_term(lexemes[i]) for i in present))
     proximity = func.ts_rank_cd(EvidencePassage.search_text, query, 32)
-    score = coverage + proximity * literal(0.1)
+    quoted = EvidencePassage.payload["metadata"]["quoted"].as_boolean().is_(True)
+    score = case((quoted, coverage * literal(QUOTED_HISTORY_WEIGHT)), else_=coverage) + proximity * literal(0.1)
     result = await db.execute(
         authorized(db, request)
         .add_columns(score)

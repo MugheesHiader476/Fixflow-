@@ -28,9 +28,11 @@ DEFAULT_OVERLAP = 0
 LONG_PROSE_OVERLAP = 40
 SLACK_TARGET_TOKENS = 600
 # 2: searchable source names in the prefix. 3: normalized provider dates (sent/posted/modified) in metadata and prefix.
-PASSAGE_VERSION = "3-cl100k_base"
+# 4: quoted email history in its own passages.
+PASSAGE_VERSION = "4-cl100k_base"
 MAX_PASSAGES = 20000
 MAX_PASSAGE_BYTES = 64 * 1024 * 1024
+QUOTED_WARNING = "Quoted text from an earlier email; its sender and date are not this message's"
 
 
 @lru_cache(maxsize=1)
@@ -141,6 +143,28 @@ def prefix(metadata: dict[str, object]) -> str:
     if "date" in values:
         values["date"] = display_date(values["date"])
     return "\n".join(f"{label}: {brief(values[key], 24)}" for label, key in fields if key in values)
+
+
+# Reply history quoted under a new message: "On <date>, <name> wrote:", Outlook headers, or a trailing ">" block.
+QUOTE_HEADER = re.compile(
+    r"^(?:On\s[^\n]{1,200}(?:\n[^\n]{1,200})?\swrote:[ \t]*$"
+    r"|-{2,}\s*Original Message\s*-{2,}"
+    r"|From:[^\n]{1,300}\n(?:Sent|Date):[^\n]{1,200})",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def quote_start(text: str) -> int | None:
+    """Where quoted reply history begins in an email body, or None. Forwarded messages are kept as content."""
+    starts = [m.start() for m in QUOTE_HEADER.finditer(text)]
+    for line in re.finditer(r"(?m)^>", text):
+        rest = [row for row in text[line.start() :].splitlines() if row.strip()]
+        if rest and sum(row.lstrip().startswith(">") for row in rest) / len(rest) >= 0.8:
+            starts.append(line.start())
+            break
+    start = min(starts, default=None)
+    # Only a reply with its own new text is split; a body that is all quote stays one message.
+    return start if start and text[:start].strip() else None
 
 
 def span(block: Block, start: int, end: int, *, rows: bool = False) -> Span:
@@ -464,28 +488,46 @@ def build_passages(document: CanonicalDocument, labels: IndexRequest) -> list[Pa
                         )
             continue
         kind: Literal["prose", "email", "slack", "code", "table"] = "email" if email else "slack" if slack else "prose"
-        if pending and (metadata != pending_metadata or kind != pending_kind):
-            flush()
         target = SLACK_TARGET_TOKENS if slack else TARGET_TOKENS
-        budget = target - tokens(prefix(metadata)) - 4
         points = [m.end() for m in re.finditer(r"[.!?][\"')\]]*(?:\s+|$)|\n\s*\n", block.content)]
+        regions: list[tuple[int, int, dict[str, object], list[str]]] = [(0, len(block.content), metadata, [])]
+        quoted = quote_start(block.content) if email else None
+        if quoted is not None:
+            # Quoted history repeats earlier messages under this message's sender and date. Keep it searchable
+            # (the original may not be synced) but in separate passages that say whose words they are not.
+            points.append(quoted)
+            regions = [
+                (0, quoted, metadata, []),
+                (
+                    quoted,
+                    len(block.content),
+                    {**metadata, "section": f"{section} / Quoted earlier messages", "quoted": True},
+                    [QUOTED_WARNING],
+                ),
+            ]
         point_set = set(points)
-        long_prose = len(block.content) > 10000 or tokens(block.content) > SOFT_MAX_TOKENS
-        overlap = LONG_PROSE_OVERLAP if kind == "prose" and long_prose else 0
-        for first, last in split_ranges(block.content, 0, len(block.content), budget, points, overlap):
-            location = span(block, first, last)
-            if pending:
-                combined = "\n\n".join(reconstruct(blocks, item) for item in [*pending, location])
-                if tokens(prefix(metadata) + "\n\n" + combined) > target:
-                    flush()
-            pending.append(location)
-            if kind != "code" and (
-                (first > 0 and first not in point_set) or (last < len(block.content) and last not in point_set)
-            ):
-                warning = "Oversized sentence split at a character boundary; refer to its canonical span"
-                if warning not in pending_warnings:
-                    pending_warnings.append(warning)
-            pending_metadata, pending_kind = metadata, kind
+        for region_start, region_end, region_metadata, region_warnings in regions:
+            if pending and (region_metadata != pending_metadata or kind != pending_kind):
+                flush()
+            budget = target - tokens(prefix(region_metadata)) - 4
+            region = block.content[region_start:region_end]
+            long_prose = len(region) > 10000 or tokens(region) > SOFT_MAX_TOKENS
+            overlap = LONG_PROSE_OVERLAP if kind == "prose" and long_prose else 0
+            for first, last in split_ranges(block.content, region_start, region_end, budget, points, overlap):
+                location = span(block, first, last)
+                if pending:
+                    combined = "\n\n".join(reconstruct(blocks, item) for item in [*pending, location])
+                    if tokens(prefix(region_metadata) + "\n\n" + combined) > target:
+                        flush()
+                pending.append(location)
+                if (first > 0 and first not in point_set) or (last < len(block.content) and last not in point_set):
+                    warning = "Oversized sentence split at a character boundary; refer to its canonical span"
+                    if warning not in pending_warnings:
+                        pending_warnings.append(warning)
+                for warning in region_warnings:
+                    if warning not in pending_warnings:
+                        pending_warnings.append(warning)
+                pending_metadata, pending_kind = region_metadata, kind
     flush()
     if not passages:
         if slack:

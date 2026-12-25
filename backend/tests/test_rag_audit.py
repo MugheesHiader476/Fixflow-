@@ -164,3 +164,30 @@ def test_timestamps_parse_from_every_provider_format() -> None:
     for value in ("2026-10-16T12:00:00Z", "2026-10-16T17:00:00+05:00", "Fri, 16 Oct 2026 12:00:00 +0000", 1792152000):
         assert parse_timestamp(value) == expected
     assert parse_timestamp("Unknown") is None and parse_timestamp("not a date") is None
+
+
+REPLY = (
+    "From: omar@example.test\nTo: priya@example.test\nSubject: Re: Renewal\n"
+    "Date: Tue, 03 Nov 2026 10:00:00 +0000\nMessage-ID: <m2>\nIn-Reply-To: <m1>\n\n"
+    "Approved up to 17,000 USD.\n\n"
+    "On Mon, 2 Nov 2026 at 09:00, Priya Shah <priya@example.test> wrote:\n"
+    "> The vendor quoted 18,400 USD per year.\n> Can finance approve it?\n"
+)
+
+
+def test_quoted_reply_history_is_kept_apart_from_the_new_message(tmp_path: Path) -> None:
+    """D6: quoted history was indexed as the replier's own words, under the reply's sender and date."""
+    values = passages_for(tmp_path, "reply.eml", REPLY, {})
+    own = [p for p in values if not p.metadata.get("quoted")]
+    quoted = [p for p in values if p.metadata.get("quoted")]
+    assert own and quoted
+    assert all("18,400" not in p.content for p in own) and any("17,000" in p.content for p in own)
+    assert any("18,400" in p.content for p in quoted)
+    assert all(str(p.metadata["section"]).endswith("Quoted earlier messages") for p in quoted)
+    assert all(any("earlier email" in w for w in p.warnings) for p in quoted)
+
+
+def test_forwarded_or_all_quoted_bodies_stay_whole(tmp_path: Path) -> None:
+    body = REPLY.replace("Approved up to 17,000 USD.\n\n", "")
+    values = passages_for(tmp_path, "quoted.eml", body, {})
+    assert values and not any(p.metadata.get("quoted") for p in values)
