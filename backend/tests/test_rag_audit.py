@@ -1,6 +1,7 @@
 """Regression tests for the RAG audit defects (RAG_AUDIT.md); each failed before its fix."""
 
 import json
+import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -19,6 +20,7 @@ from backend.schemas.evidence import EvidenceRequest, IndexRequest, Passage
 from backend.services import evidence as evidence_service
 from backend.services.ingestion import ingest_source
 from backend.services.workspace_tools import injection_warning
+from backend.tests.golden_set import DOCS, FOLLOW_UPS, QUESTIONS
 from backend.tests.test_evidence import indexed
 
 FILLER = (
@@ -334,3 +336,12 @@ async def test_startup_rebuild_can_be_deferred(monkeypatch: pytest.MonkeyPatch) 
     await main_module.rebuild_stale_indexes()
     assert calls == [1]
     get_settings.cache_clear()
+
+
+def test_draft_follow_ups_point_at_real_questions_and_evidence() -> None:
+    """The follow-up set (draft, RAG_AUDIT.md R4) stays consistent with the golden corpus."""
+    keys = {question.key for question in QUESTIONS}
+    corpus = " ".join(re.sub(r"\s+", " ", doc.content) for doc in DOCS)
+    for follow_up in FOLLOW_UPS:
+        assert follow_up.after in keys and follow_up.key not in keys
+        assert all(gold in corpus for gold in follow_up.gold), follow_up.key

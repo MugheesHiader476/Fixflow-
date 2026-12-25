@@ -48,12 +48,12 @@ from backend.processing.embedding_input import profile
 from backend.processing.passages import tokens
 from backend.repositories import evidence as evidence_repository
 from backend.repositories.parsed import parsed_source
-from backend.schemas.agent import RunRequest, SearchSnapshots
+from backend.schemas.agent import RunRequest, RunView, SearchSnapshots
 from backend.schemas.evidence import EmbeddingConfig, IndexRequest
 from backend.services import embeddings, workspace_tools
 from backend.services.agent import create, model_output, process_step, view
 from backend.services.ingestion import ingest_source
-from backend.tests.golden_set import DOCS, QUESTIONS, Question, load_corpus
+from backend.tests.golden_set import DOCS, FOLLOW_UPS, QUESTIONS, FollowUp, Question, load_corpus
 
 OWNER = "user_golden_eval"
 
@@ -206,7 +206,9 @@ async def context() -> workspace_tools.Context:
     return workspace_tools.Context(OWNER, uuid4(), RunRequest(question="golden evaluation"), scope, [])
 
 
-async def score_query(ctx: workspace_tools.Context, question: Question, query: str) -> dict[str, object]:
+async def score_query(
+    ctx: workspace_tools.Context, question: Question | FollowUp, query: str
+) -> dict[str, object]:
     started = time.perf_counter()
     result = await workspace_tools.snapshots(ctx, SearchSnapshots(query=query))
     elapsed = (time.perf_counter() - started) * 1000
@@ -259,10 +261,26 @@ async def evaluate(config: Config, identifiers: list[UUID], *, rebuild: bool) ->
         for style, query in (("question", question.question), ("keywords", question.keywords)):
             row = await score_query(ctx, question, query)
             results[style].append({"key": question.key, "split": question.split, "category": question.category, **row})
+    # Draft follow-ups (held out, never in the objective): the raw follow-up has no context of its own, so it shows
+    # what retrieval alone recovers; the resolved query shows what a model that rewrites the question would get.
+    follow_ups = []
+    for follow_up in FOLLOW_UPS:
+        raw = await score_query(ctx, follow_up, follow_up.question)
+        resolved = await score_query(ctx, follow_up, follow_up.keywords)
+        follow_ups.append({"key": follow_up.key, "raw_hit": raw["hit"], "resolved_hit": resolved["hit"],
+                           "resolved_rr": resolved["rr"]})
     return {
         "config": asdict(config),
         "label": config.label(),
         "index": stats,
+        "follow_up": {
+            "draft": True,
+            "raw_hit_rate": round(sum(bool(r["raw_hit"]) for r in follow_ups) / len(follow_ups), 3),
+            "resolved_hit_rate": round(sum(bool(r["resolved_hit"]) for r in follow_ups) / len(follow_ups), 3),
+            "rows": follow_ups,
+        }
+        if follow_ups
+        else {},
         **{
             style: {"dev": summarize(rows, "dev"), "test": summarize(rows, "test"), "all": summarize(rows)}
             for style, rows in results.items()
@@ -389,10 +407,69 @@ async def score(out: Path, config: Config) -> None:
             print(f"{split:4} {style:8} {config.label():58} hit={part['hit_rate']} mrr={part['mrr']} "
                   f"p95_tok={part['p95_evidence_tokens']} by_cat={part['by_category']}")
     print("misses", report["misses"])
+    print("follow-ups (draft)", {k: v for k, v in cast(dict[str, object], report["follow_up"]).items() if k != "rows"})
     print("Saved", out / name)
 
 
-async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
+async def run_to_end(request: RunRequest) -> tuple[AgentRun, RunView | None, str, float]:
+    """Create one chat run and drive the worker until it finishes; returns (run, view, status, seconds)."""
+    while True:
+        try:
+            async with get_session_factory()() as db:
+                db.info["owner_id"] = OWNER
+                run = await create(db, request)
+                identifier = run.id
+            break
+        except ConnectorError as error:  # run quota (GROK__REQUESTS_PER_MINUTE): wait, never skip
+            await asyncio.sleep(max(1, error.retry_after or 60))
+    started = time.perf_counter()
+    status = "queued"
+    final: RunView | None = None
+    while time.perf_counter() - started < get_settings().grok.run_timeout_seconds + 60:
+        await process_step(identifier)
+        async with get_session_factory()() as db:
+            current = await db.get(AgentRun, identifier, populate_existing=True)
+            if current is None:
+                raise RuntimeError("Evaluation run disappeared")
+            run = current
+            status = run.status
+            if status not in {"queued", "running"}:
+                db.info["owner_id"] = OWNER
+                final = await view(db, run)
+                break
+            wait = max(0.0, (run.next_attempt_at.timestamp() - time.time()))
+        await asyncio.sleep(min(30.0, max(0.2, wait)))
+    return run, final, status, round(time.perf_counter() - started, 1)
+
+
+async def follow_up_rows(split: str) -> list[dict[str, object]]:
+    """Each draft follow-up as a real second turn: the earlier question first, then the follow-up as its child."""
+    by_key = {question.key: question for question in QUESTIONS}
+    rows: list[dict[str, object]] = []
+    for follow_up in [f for f in FOLLOW_UPS if f.split == split]:
+        parent, _, parent_status, _ = await run_to_end(RunRequest(question=by_key[follow_up.after].question))
+        if parent_status != "completed":
+            rows.append({"key": follow_up.key, "status": "parent_" + parent_status, "correct": False})
+            continue
+        run, final, status, seconds = await run_to_end(
+            RunRequest(question=follow_up.question, parent_run_id=parent.id)
+        )
+        answer = final.answer if final else None
+        text = compact(" ".join([answer.answer, *(c.text for c in answer.claims)])) if answer else ""
+        rows.append({
+            "key": follow_up.key,
+            "status": status,
+            "correct": all(compact(fact) in text for fact in follow_up.answer),
+            "steps": run.steps,
+            "input_tokens": run.usage.get("input_tokens"),
+            "seconds": seconds,
+            "answer": answer.answer if answer else None,
+        })
+        print(json.dumps(rows[-1], default=str), flush=True)
+    return rows
+
+
+async def e2e(out: Path, split: str, config: Config, limit: int | None, follow_ups: bool = False) -> None:
     """Real chat runs through the worker loop (Groq). Bounded: one question at a time, sequential."""
     identifiers = await load()
     apply(config)
@@ -400,32 +477,7 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
     selected = [q for q in QUESTIONS if q.split == split][: limit or None]
     rows = []
     for question in selected:
-        while True:
-            try:
-                async with get_session_factory()() as db:
-                    db.info["owner_id"] = OWNER
-                    run = await create(db, RunRequest(question=question.question))
-                    identifier = run.id
-                break
-            except ConnectorError as error:  # run quota (GROK__REQUESTS_PER_MINUTE): wait, never skip
-                await asyncio.sleep(max(1, error.retry_after or 60))
-        started = time.perf_counter()
-        status = "queued"
-        final = None
-        while time.perf_counter() - started < get_settings().grok.run_timeout_seconds + 60:
-            await process_step(identifier)
-            async with get_session_factory()() as db:
-                current = await db.get(AgentRun, identifier, populate_existing=True)
-                if current is None:
-                    raise RuntimeError("Evaluation run disappeared")
-                run = current
-                status = run.status
-                if status not in {"queued", "running"}:
-                    db.info["owner_id"] = OWNER
-                    final = await view(db, run)
-                    break
-                wait = max(0.0, (run.next_attempt_at.timestamp() - time.time()))
-            await asyncio.sleep(min(30.0, max(0.2, wait)))
+        run, final, status, seconds = await run_to_end(RunRequest(question=question.question))
         answer = final.answer if final else None
         text = compact(" ".join([answer.answer, *(c.text for c in answer.claims)])) if answer else ""
         # Abstaining means answering without any factual claim; a claim on an unanswerable question is a miss.
@@ -444,11 +496,12 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
             "steps": run.steps,
             "input_tokens": run.usage.get("input_tokens"),
             "output_tokens": run.usage.get("output_tokens"),
-            "seconds": round(time.perf_counter() - started, 1),
+            "seconds": seconds,
             "error": run.error,
             "answer": answer.answer if answer else None,
         })
         print(json.dumps(rows[-1], default=str), flush=True)
+    extra = await follow_up_rows(split) if follow_ups else []
     finished = [r for r in rows if r["status"] == "completed"]
     summary = {
         "config": asdict(config),
@@ -462,11 +515,25 @@ async def e2e(out: Path, split: str, config: Config, limit: int | None) -> None:
         "mean_steps": mean(rows, "steps"),
         "median_seconds": statistics.median(cast(float, r["seconds"]) for r in rows) if rows else None,
         "rows": rows,
+        **(
+            {
+                "follow_up_draft": {
+                    "questions": len(extra),
+                    "accuracy": round(sum(bool(r["correct"]) for r in extra) / len(extra), 3) if extra else 0,
+                    "rows": extra,
+                }
+            }
+            if follow_ups
+            else {}
+        ),
     }
     out.mkdir(parents=True, exist_ok=True)
     name = f"e2e-{split}-{config.label().replace('/', '_').replace(' ', '_').replace('@', '_')}.json"
     (out / name).write_text(json.dumps(summary, indent=2, default=str))
-    print({k: v for k, v in summary.items() if k != "rows"})
+    print({k: v for k, v in summary.items() if k not in {"rows", "follow_up_draft"}})
+    if follow_ups:
+        draft = cast(dict[str, object], summary["follow_up_draft"])
+        print("follow-ups (draft)", {k: v for k, v in draft.items() if k != "rows"})
     print("Saved", out / name)
 
 
@@ -520,6 +587,7 @@ def main() -> None:
     parser.add_argument("--config", default="{}", help="JSON overrides of the production Config (score, e2e)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--chunk", default=None, help="Resume retrieval at stage 2: target,soft_max,overlap")
+    parser.add_argument("--follow-ups", action="store_true", help="e2e: also run the draft follow-up questions")
     args = parser.parse_args()
     guard_database()
     os.environ.setdefault("EMBEDDINGS__REQUESTS_PER_MINUTE", "600")
@@ -537,7 +605,7 @@ def main() -> None:
             elif args.mode == "score":
                 await score(args.out, config)
             else:
-                await e2e(args.out, args.split, config, args.limit)
+                await e2e(args.out, args.split, config, args.limit, args.follow_ups)
         finally:
             await close_database()
 

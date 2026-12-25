@@ -254,7 +254,7 @@ The golden documents are short (about 120 tokens per passage on average), so hit
 the more sensitive metric. Rerun the evaluation on real connector data once apps are connected.
 
 The 2026-12-25 pipeline audit ([RAG_AUDIT.md](RAG_AUDIT.md)) fixed keyword ranking, evidence order, source dates and
-quoted-email attribution. Lexical results on the held-out split: hit rate 1.0, MRR (keyword queries) 0.50–0.57 → 0.88–0.91, temporal
+quoted-email attribution. Lexical results on the held-out split: hit rate 1.0, MRR (keyword queries) 0.50–0.57 → 0.86–0.91, temporal
 questions 0 → 1.0. `backend/tests/test_golden_retrieval.py` now also gates MRR (≥ 0.7). Windows PowerShell and Docker
 commands to rerun the tests and the lexical, hybrid and end-to-end evaluations are in RAG_AUDIT.md section 7.
 

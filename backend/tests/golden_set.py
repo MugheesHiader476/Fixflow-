@@ -512,6 +512,28 @@ QUESTIONS: tuple[Question, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class FollowUp:
+    """A question that only makes sense after an earlier one in the same chat."""
+
+    key: str
+    split: Literal["dev", "test"]
+    after: str  # Key of the QUESTIONS entry asked first, in the same chat.
+    question: str
+    keywords: str  # The standalone search a model should make once it has resolved the reference.
+    gold: tuple[str, ...]
+    answer: tuple[str, ...]
+
+
+# DRAFT for the owner's review (RAG_AUDIT.md, R4). Held out: not in QUESTIONS, the retrieval gate or the tuning
+# objective. `scripts/rag_eval.py score` reports them separately; `e2e --follow-ups` runs each as a real second turn.
+FOLLOW_UPS: tuple[FollowUp, ...] = (
+    FollowUp("f01", "test", "q24", "And who owns it?", "VAT invoices issue assignee", ("zara-ahmed",), ("zara",)),
+    FollowUp("f02", "test", "q22", "When does she start?", "Ayesha Noor start date", ("starts on 4 January",),
+             ("4 January",)),
+)
+
+
 async def placeholder_credential(db: AsyncSession, owner: str) -> UUID:
     # Chat only includes accounts with a credential reference; snapshot search never decrypts it.
     credential = ConnectorCredential(owner_id=owner, ciphertext="golden-evaluation-placeholder")

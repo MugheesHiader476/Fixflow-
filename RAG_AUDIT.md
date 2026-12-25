@@ -6,7 +6,7 @@ per fix. Every number below comes from a command that was run; anything not run 
 ## 1. Verdict
 
 **Ready with risks.** Keyword retrieval, evidence ordering, source dates and quoted-email attribution were wrong and
-are now fixed with tests. On the held-out split, keyword MRR went from 0.50–0.57 to 0.88–0.91, and temporal questions
+are now fixed with tests. On the held-out split, keyword MRR went from 0.50–0.57 to 0.86–0.91, and temporal questions
 went from 0.0 to 1.0 (ranges over repeated runs in section 4). Hybrid (Ollama) retrieval and answer quality (Groq) could not run in the audit sandbox, so they
 are unverified; the commands to measure them are in section 7.
 
@@ -86,7 +86,7 @@ each failed before its fix and passes after it.
 
 | Question | Split | Query style | First lost at | Now |
 | --- | --- | --- | --- | --- |
-| q18 new computers → laptop refresh | dev | both | Retrieval: vocabulary gap that only semantic search can bridge | Missed in 3 of 4 runs (a tie-break hit once) |
+| q18 new computers → laptop refresh | dev | both | Retrieval: vocabulary gap that only semantic search can bridge | Missed in 4 of 5 runs (a tie-break hit once) |
 | q20 hosted vector service → in-region | dev | keywords | Retrieval: paraphrase ("hosted" vs "managed") | Still missed lexically (now also with full question) |
 | q22 new data engineering hire | test | question | Retrieval ranking (D1) | Hit |
 | q26 certificate outage follow-ups | dev | question | Retrieval ranking (D1) | Hit |
@@ -101,15 +101,15 @@ window) were set before measuring and not tuned. Retrieval mode: **lexical** (sh
 `python -m scripts.rag_eval score --config '{"hybrid": false}'`. "Hit" means every gold substring reached the model's
 tool result (the final prompt). Recall@k here is that hit rate at k = 5 passages / 1,800 tokens.
 
-Each side was run several times (before: 3 runs on `5736d93`; after: 4 runs on the final code). The golden corpus
+Each side was run several times (before: 3 runs on `5736d93`; after: 5 runs on the final code). The golden corpus
 gets new random source ids on every load, and ids break score ties, so MRR moves a few points between runs; ranges
-are shown. Hit rates were identical across runs except q18 (hit in 1 of 4 runs after).
+are shown. Hit rates were identical across runs except q18 (hit in 1 of 5 runs after).
 
 **Held-out (test split, 20 answerable)**
 
 | Query style | Hit rate before → after | MRR before → after | Temporal hit | Mean / p95 evidence tokens (one run each) |
 | --- | --- | --- | --- | --- |
-| Keywords (what the model sends) | 1.00 → 1.00 | 0.50–0.57 → **0.88–0.91** | 1.0 → 1.0 | 828 / 1,479 → 802 / 1,481 |
+| Keywords (what the model sends) | 1.00 → 1.00 | 0.50–0.57 → **0.86–0.91** | 1.0 → 1.0 | 828 / 1,479 → 802 / 1,481 |
 | Full question | 0.90 → **1.00** | 0.38–0.44 → **0.83–0.85** | 0.0 → **1.0** | 1,117 / 1,679 → 833 / 1,505 |
 
 **Dev split (18 answerable)**
@@ -170,8 +170,12 @@ swaps already give zero search downtime, and the old index is derived data that 
 - **R7:** the two dev paraphrase misses (q18 "new computers" → laptop refresh, q20 "hosted" → managed vector
   database) are vocabulary gaps that semantic search exists for. I did not add synonyms for them: that would tune on the
   eval set and not generalise.
-- **R4:** there are no follow-up (multi-turn) questions in the eval set; query rewriting for follow-ups is left to the
-  chat model. Suggested draft additions for review: "And who owns it?" after q24, "When does she start?" after q22.
+- **R4:** follow-up questions. Query rewriting for follow-ups is left to the chat model. Two **draft** follow-ups are
+  now in `backend/tests/golden_set.py` (`FOLLOW_UPS`, held out, not in the gate or the objective): f01 "And who owns
+  it?" after q24, and f02 "When does she start?" after q22. `score` reports them separately: lexical retrieval finds the
+  evidence for the raw follow-up in 1 of 2 cases and for the resolved query in 2 of 2, so follow-ups depend on the model
+  rewriting the question. `e2e --follow-ups` runs each as a real second turn (`parent_run_id`); **not measured**
+  (needs Groq). Please review or edit both questions.
 - **R5:** quoted history is still indexed (the original may not be synced), so a reply and its original can both be
   returned; they are labelled, not merged.
 - **R6:** the injection warning is pattern-based defence in depth, not a guarantee.
@@ -181,7 +185,7 @@ swaps already give zero search downtime, and the old index is derived data that 
 - Settled: the rebuild runs automatically at startup, with the old index serving until each swap (D12), and it can be
   deferred with `PASSAGES_REBUILD_ON_STARTUP=false`.
 - Settled: the commands for the hybrid and end-to-end evals are in section 7 (Groq free tier, expected cost about $0).
-- Needed: approve or edit the draft follow-up questions in R4 before they join the golden set.
+- Needed: review or edit the two draft follow-up questions in R4.
 - Needed: run the hybrid evaluation once. If hybrid recall drops with the new prefixes, re-check
   `EMBEDDINGS__MIN_SIMILARITY` on the dev split only.
 
@@ -216,7 +220,7 @@ docker compose run --rm --no-deps -e DATABASE_URL=$eval -e EVAL_EMBEDDINGS_URL=h
   python -m scripts.rag_eval score --out /tmp/rag-eval
 # End to end on the held-out split (uses your Groq free-tier quota; GROK__* come from .env):
 docker compose run --rm --no-deps -e DATABASE_URL=$eval -e EVAL_EMBEDDINGS_URL=http://ollama:11434 backend `
-  python -m scripts.rag_eval e2e --split test --out /tmp/rag-eval
+  python -m scripts.rag_eval e2e --split test --follow-ups --out /tmp/rag-eval
 ```
 
 Tests run natively against the published database port (`POSTGRES_PORT`, default 5432):
