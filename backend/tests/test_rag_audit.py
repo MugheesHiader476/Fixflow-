@@ -204,3 +204,18 @@ def test_deep_section_paths_keep_their_most_specific_heading(tmp_path: Path) -> 
     values = passages_for(tmp_path, "deep.md", "\n\n".join([*headings, "Page the secondary after 10 minutes."]), {})
     section = next(line for line in values[0].prefix.splitlines() if line.startswith("Section: "))
     assert section.endswith("Severity one pager rotation"), section
+
+
+@pytest.mark.anyio
+async def test_neighbours_sharing_only_stopwords_are_not_added(client: httpx.AsyncClient) -> None:
+    """D8: neighbour expansion accepted any passage sharing a word such as "the" with the question."""
+    filler = " ".join(f"Office plants on floor {n} get watered by the facilities crew every week." for n in range(60))
+    blocker = "Payment testing blocks the release. " + "QA found two failing refund scenarios in staging. " * 8
+    await indexed(client, "# Release\n\n" + blocker + "\n\n" + filler)
+    result = await client.post(
+        "/api/evidence/search", json={"question": "Why does payment testing block the release?", "project": "Atlas"}
+    )
+    assert result.status_code == 200, result.text
+    contents = [hit["passage"]["content"] for hit in result.json()["passages"]]
+    assert any("Payment testing" in text for text in contents)
+    assert not any("Office plants" in text and "Payment" not in text for text in contents), contents

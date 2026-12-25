@@ -119,18 +119,34 @@ def evict_weaker(selected: list[EvidenceHit], anchor: EvidenceHit) -> bool:
     return True
 
 
+# Function words that say nothing about which passage is relevant (a neighbour sharing "the" is not related).
+STOPWORDS = frozenset(
+    [
+        "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do", "does", "for",
+        "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "of", "on", "or",
+        "our", "should", "so", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to",
+        "us", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why", "will", "with", "would",
+        "you", "your",
+    ]
+)
+
+
+def terms(text: str) -> set[str]:
+    return words(text) - STOPWORDS
+
+
 def needs_neighbour(hit: EvidenceHit, question: str) -> bool:
     p = hit.passage
     if p.kind == "slack":
         return True
     if p.kind not in {"prose", "email", "code"}:
         return False
-    terms = words(question) - {"what", "why", "how", "the", "is", "a", "and", "of", "to", "in"}
+    terms_ = terms(question)
     # Expand only a hit touching an edge or a passage explicitly marked as split code.
     if p.warnings:
         return True
     body = re.findall(r"\w+", p.content.casefold())
-    positions = [i for i, word in enumerate(body) if word in terms]
+    positions = [i for i, word in enumerate(body) if word in terms_]
     return bool(positions) and (min(positions) < 20 or max(positions) >= len(body) - 20)
 
 
@@ -187,7 +203,7 @@ async def search(
                 ):
                     continue
                 if extra.reason == "neighbour" and not (
-                    words(extra.passage.content) & words(request.question)
+                    terms(extra.passage.content) & terms(request.question)
                     or extra.passage.spans[0].block_id == hit.passage.spans[-1].block_id
                 ):
                     continue
