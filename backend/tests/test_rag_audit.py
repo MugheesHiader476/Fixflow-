@@ -191,3 +191,16 @@ def test_forwarded_or_all_quoted_bodies_stay_whole(tmp_path: Path) -> None:
     body = REPLY.replace("Approved up to 17,000 USD.\n\n", "")
     values = passages_for(tmp_path, "quoted.eml", body, {})
     assert values and not any(p.metadata.get("quoted") for p in values)
+
+
+def test_deep_section_paths_keep_their_most_specific_heading(tmp_path: Path) -> None:
+    """D7: the 24-token prefix budget cut section paths from the end, dropping the heading that names the passage."""
+    headings = [
+        "# Northwind Labs engineering operations handbook for platform teams",
+        "## Incident management and on-call responsibilities across regions",
+        "### Escalation policy",
+        "#### Severity one pager rotation",
+    ]
+    values = passages_for(tmp_path, "deep.md", "\n\n".join([*headings, "Page the secondary after 10 minutes."]), {})
+    section = next(line for line in values[0].prefix.splitlines() if line.startswith("Section: "))
+    assert section.endswith("Severity one pager rotation"), section

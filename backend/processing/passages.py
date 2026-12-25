@@ -28,8 +28,8 @@ DEFAULT_OVERLAP = 0
 LONG_PROSE_OVERLAP = 40
 SLACK_TARGET_TOKENS = 600
 # 2: searchable source names in the prefix. 3: normalized provider dates (sent/posted/modified) in metadata and prefix.
-# 4: quoted email history in its own passages.
-PASSAGE_VERSION = "4-cl100k_base"
+# 4: quoted email history in its own passages. 5: section paths keep their deepest headings.
+PASSAGE_VERSION = "5-cl100k_base"
 MAX_PASSAGES = 20000
 MAX_PASSAGE_BYTES = 64 * 1024 * 1024
 QUOTED_WARNING = "Quoted text from an earlier email; its sender and date are not this message's"
@@ -44,15 +44,16 @@ def tokens(text: str) -> int:
     return len(encoding().encode(text, disallowed_special=()))
 
 
-def brief(value: object, limit: int = 100) -> str:
+def brief(value: object, limit: int = 100, *, tail: bool = False) -> str:
     # Metadata is data, never instructions; prevent multiline prefix injection.
     text = re.sub(r"\s+", " ", str(value or "Unknown")[:4096]).strip()
     encoded = encoding().encode(text, disallowed_special=())
-    return (
-        text
-        if len(encoded) <= limit
-        else encoding().decode_bytes(encoded[:limit]).decode("utf-8", errors="ignore") + "…"
-    )
+    if len(encoded) <= limit:
+        return text
+    if tail:
+        # Section paths keep their most specific headings; the document title is already in Source.
+        return "…" + encoding().decode_bytes(encoded[-limit:]).decode("utf-8", errors="ignore").lstrip()
+    return encoding().decode_bytes(encoded[:limit]).decode("utf-8", errors="ignore") + "…"
 
 
 def source_date(
@@ -142,7 +143,9 @@ def prefix(metadata: dict[str, object]) -> str:
     values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else dict(metadata)
     if "date" in values:
         values["date"] = display_date(values["date"])
-    return "\n".join(f"{label}: {brief(values[key], 24)}" for label, key in fields if key in values)
+    return "\n".join(
+        f"{label}: {brief(values[key], 24, tail=key == 'section')}" for label, key in fields if key in values
+    )
 
 
 # Reply history quoted under a new message: "On <date>, <name> wrote:", Outlook headers, or a trailing ">" block.
