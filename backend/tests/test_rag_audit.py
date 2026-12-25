@@ -1,13 +1,18 @@
 """Regression tests for the RAG audit defects (RAG_AUDIT.md); each failed before its fix."""
 
+from datetime import date
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import pytest
 
+from backend.db.session import get_session_factory
 from backend.processing.passages import build_passages, validate_passage
 from backend.processing.pipeline.runner import run_pipeline
-from backend.schemas.evidence import IndexRequest, Passage
+from backend.schemas.evidence import EvidenceRequest, IndexRequest, Passage
+from backend.services import evidence as evidence_service
+from backend.services.ingestion import ingest_source
 from backend.tests.test_evidence import indexed
 
 FILLER = (
@@ -87,3 +92,37 @@ def test_source_dates_are_normalized_from_provider_metadata(
     for value in values:
         assert (value.metadata["date"], value.metadata["date_basis"]) == expected
         assert f"Date: {expected[0][:10]}" in value.prefix
+
+
+async def dated(client: httpx.AsyncClient, body: str, day: str) -> UUID:
+    response = await client.post("/api/documents", data={"content": body, "value": "Release notes"})
+    assert response.status_code == 202, response.text
+    identifier = UUID(response.json()["id"])
+    await ingest_source(identifier)
+    receipt = await client.post(
+        f"/api/evidence/sources/{identifier}/index",
+        json={"project": "Atlas", "title": "Release notes " + day, "document_date": day},
+    )
+    assert receipt.status_code == 200, receipt.text
+    return identifier
+
+
+async def chat_search(question: str, **options: object) -> list[str]:
+    request = EvidenceRequest(
+        question=question, project="Atlas", max_passages=1, expand_context=False, **options
+    )
+    async with get_session_factory()() as db:
+        db.info["owner_id"] = "user_test"
+        result = await evidence_service.search(db, request, live_gate=False)
+    return [hit.passage.content for hit in result.passages]
+
+
+@pytest.mark.anyio
+async def test_date_bounds_filter_sources_by_their_date(client: httpx.AsyncClient) -> None:
+    """D4: search had no way to restrict sources by date, so "since 20 October" could only be a keyword."""
+    await dated(client, "# Release\n\nThe release target is Friday.", "2026-10-01")
+    await dated(client, "# Release\n\nThe release target is Monday.", "2026-11-01")
+    assert await chat_search("release target", after=date(2026, 10, 20)) == ["The release target is Monday."]
+    assert await chat_search("release target", before=date(2026, 10, 20)) == ["The release target is Friday."]
+    assert await chat_search("release target", after=date(2026, 12, 1)) == []
+

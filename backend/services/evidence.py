@@ -127,6 +127,8 @@ async def search(
     matches = await repository.candidates(db, request)
     if request.retrieval == "hybrid":
         matches = await hybrid(db, request, matches, embedding or EmbeddingConfig(), usage, warnings)
+    if (request.after or request.before) and not matches:
+        warnings.append("No dated source matched in that date range; undated sources are excluded by date filters.")
     matches.sort(key=lambda h: (-h.score, h.passage.id))
     # Main matches are reserved first; expansion cannot displace stronger hits.
     for hit in matches:

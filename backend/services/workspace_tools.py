@@ -383,6 +383,8 @@ async def snapshots(ctx: Context, args: SearchSnapshots) -> dict[str, object]:
         context_tokens=SNAPSHOT_CONTEXT_TOKENS,
         candidate_limit=SNAPSHOT_CANDIDATE_LIMIT,
         retrieval="hybrid" if get_settings().embeddings.configured else "lexical",
+        after=args.after,
+        before=args.before,
     )
     output: list[Material] = []
     async with get_session_factory()() as db:
@@ -408,7 +410,8 @@ async def snapshots(ctx: Context, args: SearchSnapshots) -> dict[str, object]:
         # Include parsed documents that have no opt-in passage index, while keeping SQL ACL first.
         match_terms = list(dict.fromkeys(re.findall(r"\w+", args.query)[:24]))
         terms = " OR ".join(match_terms)
-        if terms:
+        # Unindexed snapshots carry no source date, so date-filtered searches leave them out.
+        if terms and args.after is None and args.before is None:
             query = func.websearch_to_tsquery("english", terms)
             indexed = select(PassageIndex.source_id)
             statement = (

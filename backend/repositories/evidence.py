@@ -4,7 +4,7 @@ import asyncio
 import logging
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import case, delete, func, literal, or_, select
@@ -17,6 +17,7 @@ from backend.db.session import get_session_factory
 from backend.processing.embedding_input import input_hash, profile
 from backend.processing.passages import PASSAGE_VERSION, build_passages, source_metadata, validate_passage
 from backend.processing.pipeline.validation import validate_result
+from backend.processing.temporal import parse_timestamp
 from backend.repositories.parsed import parsed_source
 from backend.repositories.source_access import accessible_source
 from backend.schemas.evidence import EvidenceHit, EvidenceRequest, IndexRequest, Passage
@@ -83,6 +84,7 @@ async def write_index(db: AsyncSession, source: KnowledgeSource, result: Pipelin
                 prefix=p.prefix,
                 payload=p.model_dump(mode="json"),
                 embedding_input_hash=input_hash(p.prefix, p.content),
+                document_date=parse_timestamp(p.metadata.get("date")),
             )
             for p in passages
         ]
@@ -201,6 +203,12 @@ def authorized(db: AsyncSession, request: EvidenceRequest) -> Select[tuple[Evide
         statement = statement.where(selected)
     if request.source_ids:
         statement = statement.where(KnowledgeSource.id.in_(request.source_ids))
+    if request.after:
+        start = datetime(request.after.year, request.after.month, request.after.day, tzinfo=UTC)
+        statement = statement.where(EvidencePassage.document_date >= start)
+    if request.before:
+        end = request.before + timedelta(days=1)
+        statement = statement.where(EvidencePassage.document_date < datetime(end.year, end.month, end.day, tzinfo=UTC))
     return statement
 
 

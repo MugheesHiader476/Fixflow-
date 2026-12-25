@@ -108,12 +108,17 @@ class EvidenceRequest(Contract):
     all_projects: bool = False
     connector_account_ids: list[UUID] | None = Field(default=None, max_length=20)
     include_manual_sources: bool = True
+    # Inclusive source-date bounds (sent/posted/modified). Undated sources are excluded while either is set.
+    after: date | None = None
+    before: date | None = None
 
     @model_validator(mode="after")
     def nonblank(self) -> "EvidenceRequest":
         self.question, self.project = self.question.strip(), self.project.strip()
         if not self.question or not self.project:
             raise ValueError("Question and project must be nonblank")
+        if self.after and self.before and self.after > self.before:
+            raise ValueError("after must not be later than before")
         return self
 
 
