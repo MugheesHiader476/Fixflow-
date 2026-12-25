@@ -11,7 +11,7 @@ FixFlow is a private chat assistant for your uploads and selected Gmail, Google 
 
 - **Connectors:** native OAuth for Gmail, Google Drive, GitHub and Slack. You choose exactly which labels, folders, repositories or channels chat may read.
 - **Parsing pipeline:** durable PostgreSQL job queue, document inspection, optional OCR, quality checks and structure-aware passages.
-- **Retrieval:** PostgreSQL lexical search plus hybrid RRF search with free local `nomic-embed-text` embeddings served by Ollama (no API key).
+- **Retrieval:** PostgreSQL keyword search ranked by rare, stemmed terms (IDF), plus hybrid RRF search with free local `nomic-embed-text` embeddings served by Ollama (no API key). Every passage carries its source date (sent, posted or last changed), so search can filter by date and ranks newer sources first for "latest" questions. See [RAG_AUDIT.md](RAG_AUDIT.md).
 - **Answers:** a bounded tool-calling loop on Groq or xAI models that cites quotations from the sources it consulted.
 - **Evaluation:** a golden-set RAG evaluation with 42 labelled questions; [results below](#rag-evaluation-golden-set).
 - **Security:** Clerk authentication, per-owner access checks, source permissions and an optional two-replica backend behind Nginx.
@@ -253,6 +253,11 @@ Results (2026-11-25, nomic-embed-text, qwen/qwen3.8-27b on Groq's free tier):
 The golden documents are short (about 120 tokens per passage on average), so hit rate is near its ceiling and MRR is
 the more sensitive metric. Rerun the evaluation on real connector data once apps are connected.
 
+The 2026-12-25 pipeline audit ([RAG_AUDIT.md](RAG_AUDIT.md)) fixed keyword ranking, evidence order, source dates and
+quoted-email attribution. Lexical results on the held-out split: hit rate 1.0, MRR (keyword queries) 0.50–0.57 → 0.86–0.91, temporal
+questions 0 → 1.0. `backend/tests/test_golden_retrieval.py` now also gates MRR (≥ 0.7). Windows PowerShell and Docker
+commands to rerun the tests and the lexical, hybrid and end-to-end evaluations are in RAG_AUDIT.md section 7.
+
 ## Docker
 
 Configure root `.env` from `.env.example` without overwriting existing credentials, then run `docker compose up -d`. The order remains healthy database → migration → backend → frontend → public gateway. No model overlay/relay remains. Preserve existing DB/upload volumes; never use `docker compose down -v` unless deliberately erasing them.
@@ -271,7 +276,7 @@ generates a development certificate for a public hostname.
 
 Migration `0006` adds the `parsed` terminal state and preserves all records. Existing application databases must be upgraded before this checkout processes uploads. No automatic bulk reprocessing occurs. Re-upload/update explicitly to replace an older artifact with the current parsing contract. Older chunk/vector rows remain stored and unused.
 
-Migrations `0007`–`0009` add separate opt-in passage/index tables, source-scoped vectors and durable embedding jobs. Migration `0010` adds durable assistant messages, historical email actions and private file tickets. Review the migrations and apply through `head` before using this checkout; there is no automatic corpus backfill; newly parsed sources are indexed and queued for local embedding automatically (`EMBEDDINGS__AUTO_EMBED=false` disables queueing). Lexical search works without the embedding service. Chat chooses available retrieval automatically; generation requires `GROK__PROVIDER`/`GROK__API_KEY`/`GROK__MODEL`. The separate evidence-only API remains compatible with `EVIDENCE__API_KEY`/`EVIDENCE__MODEL`. Exact/latest/live facts require authorized native tools; unsupported operations are reported explicitly.
+Migrations `0007`–`0009` add separate opt-in passage/index tables, source-scoped vectors and durable embedding jobs. Migration `0010` adds durable assistant messages, historical email actions and private file tickets. Review the migrations and apply through `head` before using this checkout; there is no automatic corpus backfill; newly parsed sources are indexed and queued for local embedding automatically (`EMBEDDINGS__AUTO_EMBED=false` disables queueing). Lexical search works without the embedding service. Chat chooses available retrieval automatically; generation requires `GROK__PROVIDER`/`GROK__API_KEY`/`GROK__MODEL`. The separate evidence API (`/api/evidence/answer`) uses `EVIDENCE__API_KEY`/`EVIDENCE__MODEL` (OpenAI Responses) when set, and otherwise the same `GROK__*` chat provider. Migration `0012` adds a source-date column to passages. After a chunking change (`PASSAGE_VERSION`), startup rebuilds passage indexes in the background; each older index keeps serving until its rebuild commits, and `PASSAGES_REBUILD_ON_STARTUP=false` defers the rebuild. Exact/latest/live facts require authorized native tools; unsupported operations are reported explicitly.
 
 ## Supported parsing
 

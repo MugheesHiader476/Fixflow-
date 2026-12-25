@@ -64,6 +64,7 @@ next-env.d.ts
 ![Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]
 # Project audit/handover reports and committed docs are tracked.
 !/AUDIT.md
+!/RAG_AUDIT.md
 !/COMPLETION_REPORT.md
 !/docs/
 !/docs/**/*.md

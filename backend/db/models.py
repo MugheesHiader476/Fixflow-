@@ -110,6 +110,7 @@ class EvidencePassage(Base):
         UniqueConstraint("source_id", "ordinal", name="uq_evidence_source_ordinal"),
         UniqueConstraint("source_id", "id", name="uq_evidence_source_id"),
         Index("ix_evidence_search", "search_text", postgresql_using="gin"),
+        Index("ix_evidence_document_date", "document_date"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     source_id: Mapped[UUID] = mapped_column(ForeignKey("passage_indexes.source_id", ondelete="CASCADE"), index=True)
@@ -119,6 +120,8 @@ class EvidencePassage(Base):
     prefix: Mapped[str] = mapped_column(Text)
     payload: Mapped[dict[str, object]] = mapped_column(JSONB)
     embedding_input_hash: Mapped[str | None] = mapped_column(String(64))
+    # Provider date of the source (sent/posted/modified), copied from the payload for date-filtered search.
+    document_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     search_text: Mapped[str] = mapped_column(
         TSVECTOR,
         Computed(

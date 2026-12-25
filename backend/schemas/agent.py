@@ -1,6 +1,6 @@
 """Owner-scoped bounded workspace workflows; model tool arguments grant no permissions."""
 
-from datetime import datetime
+from datetime import date, datetime
 from email.utils import parseaddr
 from typing import Literal
 from uuid import UUID
@@ -94,6 +94,12 @@ class ToolArgs(Contract):
 class SearchSnapshots(Contract):
     query: str = Field(min_length=1, max_length=500)
     provider: Provider | None = None
+    after: date | None = Field(
+        default=None, description="Only sources sent, posted or changed on or after this date (YYYY-MM-DD)"
+    )
+    before: date | None = Field(
+        default=None, description="Only sources sent, posted or changed on or before this date (YYYY-MM-DD)"
+    )
 
 
 class SearchProvider(ToolArgs):

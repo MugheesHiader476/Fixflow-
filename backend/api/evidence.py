@@ -98,8 +98,11 @@ async def answer(payload: EvidenceRequest, db: Database) -> EvidenceAnswer:
     config = get_settings().evidence
     if payload.synthesize:
         await reserve("evidence-answer:" + owner_id(db), 60, config.requests_per_minute)
+        if not (config.api_key and config.model):
+            # The chat provider's own budget applies when it answers here too.
+            await reserve("evidence-chat:" + owner_id(db), 60, get_settings().grok.requests_per_minute)
     try:
-        result = await evidence.answer(db, payload, config, get_settings().embeddings)
+        result = await evidence.answer(db, payload, config, get_settings().embeddings, get_settings().grok)
     except ValueError as error:
         raise HTTPException(409, "Indexed evidence could not be verified; refresh or re-index the source") from error
     result.elapsed_ms = round((time.perf_counter() - started) * 1000, 3)

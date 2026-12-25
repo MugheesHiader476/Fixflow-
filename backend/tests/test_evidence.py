@@ -531,7 +531,7 @@ async def test_chat_search_keeps_passages_for_current_status_questions(client: h
     assert open_.passages and any("confirm live facts" in warning for warning in open_.warnings)
 
 
-async def test_passage_version_change_skips_stale_index_then_rebuilds(
+async def test_passage_version_change_serves_stale_index_then_rebuilds(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await indexed(client, "Payment testing is blocking the release.")
@@ -540,7 +540,8 @@ async def test_passage_version_change_skips_stale_index_then_rebuilds(
     monkeypatch.setattr("backend.processing.passages.PASSAGE_VERSION", "test-next-cl100k_base")
     monkeypatch.setattr("backend.repositories.evidence.PASSAGE_VERSION", "test-next-cl100k_base")
     stale = await search(client)
-    assert stale.status_code == 200 and stale.json()["passages"] == []
+    # The old index keeps serving (its evidence still matches the canonical text) until the rebuild commits.
+    assert stale.status_code == 200 and "blocking the release" in stale.json()["passages"][0]["passage"]["content"]
     assert await refresh_stale_indexes() == 1
     hits = (await search(client)).json()["passages"]
     assert hits and "blocking the release" in hits[0]["passage"]["content"]

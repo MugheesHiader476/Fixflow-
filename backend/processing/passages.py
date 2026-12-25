@@ -18,6 +18,7 @@ import tiktoken
 
 from backend.processing.pipeline.parsers import render_table
 from backend.processing.pipeline.structure import lexical_code
+from backend.processing.temporal import iso, parse_timestamp
 from backend.schemas.evidence import IndexRequest, Passage, Span
 from backend.schemas.pipeline import Block, CanonicalDocument, digest
 
@@ -26,9 +27,12 @@ SOFT_MAX_TOKENS = 650
 DEFAULT_OVERLAP = 0
 LONG_PROSE_OVERLAP = 40
 SLACK_TARGET_TOKENS = 600
-PASSAGE_VERSION = "2-cl100k_base"  # 2: searchable source names in the prefix
+# 2: searchable source names in the prefix. 3: normalized provider dates (sent/posted/modified) in metadata and prefix.
+# 4: quoted email history in its own passages. 5: section paths keep their deepest headings. 6: author and link.
+PASSAGE_VERSION = "6-cl100k_base"
 MAX_PASSAGES = 20000
 MAX_PASSAGE_BYTES = 64 * 1024 * 1024
+QUOTED_WARNING = "Quoted text from an earlier email; its sender and date are not this message's"
 
 
 @lru_cache(maxsize=1)
@@ -40,15 +44,65 @@ def tokens(text: str) -> int:
     return len(encoding().encode(text, disallowed_special=()))
 
 
-def brief(value: object, limit: int = 100) -> str:
+def brief(value: object, limit: int = 100, *, tail: bool = False) -> str:
     # Metadata is data, never instructions; prevent multiline prefix injection.
     text = re.sub(r"\s+", " ", str(value or "Unknown")[:4096]).strip()
     encoded = encoding().encode(text, disallowed_special=())
-    return (
-        text
-        if len(encoded) <= limit
-        else encoding().decode_bytes(encoded[:limit]).decode("utf-8", errors="ignore") + "…"
-    )
+    if len(encoded) <= limit:
+        return text
+    if tail:
+        # Section paths keep their most specific headings; the document title is already in Source.
+        return "…" + encoding().decode_bytes(encoded[-limit:]).decode("utf-8", errors="ignore").lstrip()
+    return encoding().decode_bytes(encoded[:limit]).decode("utf-8", errors="ignore") + "…"
+
+
+def source_date(
+    document: CanonicalDocument, native: dict[str, object], email: dict[str, str]
+) -> tuple[str | None, str]:
+    """When the source was sent, posted or last changed, from provider metadata only (never from body text)."""
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    candidates: list[tuple[object, str]] = []
+    if document.profile.modality == "email":
+        candidates += [(native.get("date"), "sent"), (email.get("date"), "sent")]
+        candidates.append((native.get("received_at"), "received"))
+    if document.source.context.get("provider") == "slack" or native.get("message_ts"):
+        candidates += [(native.get("created_at"), "posted"), (native.get("message_ts"), "posted")]
+    candidates += [
+        (native.get("updated_at"), "modified"),
+        (item.get("updated_at"), "modified"),
+        (item.get("published_at"), "published"),
+        (native.get("date"), "source"),
+        (native.get("created_at"), "created"),
+        (item.get("created_at"), "created"),
+    ]
+    for value, basis in candidates:
+        moment = parse_timestamp(value)
+        if moment is not None:
+            return iso(moment), basis
+    return None, "unknown"
+
+
+def source_url(native: dict[str, object]) -> str | None:
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    for value in (native.get("web_url"), native.get("webViewLink"), native.get("html_url"), item.get("html_url")):
+        if isinstance(value, str) and re.match(r"https://[^\s/]+/", value) and len(value) <= 2048:
+            return value
+    return None
+
+
+def source_author(native: dict[str, object]) -> str | None:
+    owners = native.get("owners")
+    if isinstance(owners, list) and owners and isinstance(owners[0], dict):
+        name = owners[0].get("displayName") or owners[0].get("emailAddress")
+        return str(name) if name else None
+    nested = native.get("object")
+    item = nested if isinstance(nested, dict) else {}
+    user = item.get("user") or item.get("author")
+    if isinstance(user, dict) and user.get("login"):
+        return str(user["login"])
+    return None
 
 
 def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[str, object]:
@@ -61,15 +115,19 @@ def source_metadata(document: CanonicalDocument, labels: IndexRequest) -> dict[s
         for header in headers:
             if isinstance(header, dict):
                 email.setdefault(str(header.get("name", "")).lower(), str(header.get("value", "")))
+    moment, basis = source_date(document, native, email)
     metadata: dict[str, object] = {
         "project": labels.project,
         "source": labels.title or context.get("title") or context.get("filename") or document.source.filename,
-        "date": labels.document_date.isoformat()
-        if labels.document_date
-        else (native.get("date") or email.get("date") or native.get("created_at") or "Unknown"),
-        "date_basis": "owner_supplied" if labels.document_date else "source_metadata",
+        "date": labels.document_date.isoformat() if labels.document_date else (moment or "Unknown"),
+        "date_basis": "owner_supplied" if labels.document_date else basis,
         "source_version": document.source.version,
     }
+    author, url = source_author(native), source_url(native)
+    if author:
+        metadata["author"] = author
+    if url:
+        metadata["url"] = url
     # Deliberately avoid copying arbitrary envelopes/permission/credential fields.
     if document.profile.modality == "email":
         metadata.update(
@@ -100,11 +158,44 @@ def searchable_name(value: object) -> str:
     return f"{words} ({name})" if words and words != name and re.search(r"[_\-.]", name) else name
 
 
+def display_date(value: object) -> object:
+    """`2026-11-06T06:30:00Z` → `2026-11-06`: one token-cheap form that keyword and vector search both match."""
+    text = str(value or "")
+    return text[:10] if re.match(r"\d{4}-\d{2}-\d{2}", text) else value
+
+
 def prefix(metadata: dict[str, object]) -> str:
     fields = [("Project", "project"), ("Source", "source"), ("Section", "section"), ("Date", "date")]
-    fields += [("Sender", "sender"), ("Subject", "subject"), ("File", "file_path"), ("Function", "function")]
-    values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else metadata
-    return "\n".join(f"{label}: {brief(values[key], 24)}" for label, key in fields if key in values)
+    fields += [("Sender", "sender"), ("Author", "author"), ("Subject", "subject"), ("File", "file_path")]
+    fields += [("Function", "function")]
+    values = {**metadata, "source": searchable_name(metadata["source"])} if "source" in metadata else dict(metadata)
+    if "date" in values:
+        values["date"] = display_date(values["date"])
+    return "\n".join(
+        f"{label}: {brief(values[key], 24, tail=key == 'section')}" for label, key in fields if key in values
+    )
+
+
+# Reply history quoted under a new message: "On <date>, <name> wrote:", Outlook headers, or a trailing ">" block.
+QUOTE_HEADER = re.compile(
+    r"^(?:On\s[^\n]{1,200}(?:\n[^\n]{1,200})?\swrote:[ \t]*$"
+    r"|-{2,}\s*Original Message\s*-{2,}"
+    r"|From:[^\n]{1,300}\n(?:Sent|Date):[^\n]{1,200})",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def quote_start(text: str) -> int | None:
+    """Where quoted reply history begins in an email body, or None. Forwarded messages are kept as content."""
+    starts = [m.start() for m in QUOTE_HEADER.finditer(text)]
+    for line in re.finditer(r"(?m)^>", text):
+        rest = [row for row in text[line.start() :].splitlines() if row.strip()]
+        if rest and sum(row.lstrip().startswith(">") for row in rest) / len(rest) >= 0.8:
+            starts.append(line.start())
+            break
+    start = min(starts, default=None)
+    # Only a reply with its own new text is split; a body that is all quote stays one message.
+    return start if start and text[:start].strip() else None
 
 
 def span(block: Block, start: int, end: int, *, rows: bool = False) -> Span:
@@ -173,6 +264,23 @@ def validate_passage(document: CanonicalDocument, passage: Passage) -> None:
         expected = span(blocks[location.block_id], location.start, location.end, rows=location.unit == "rows")
         if location != expected:
             raise ValueError("Passage location mismatch")
+
+
+def validate_stale_passage(document: CanonicalDocument, passage: Passage) -> None:
+    """Integrity of a passage built by an older passage version, still served until its index is rebuilt.
+
+    Its prefix and id follow the older format, so only the evidence itself is checked: same source and canonical
+    document, and every span reconstructs exactly the stored content from today's canonical blocks.
+    """
+    blocks = {b.block_id: b for b in document.blocks}
+    if (
+        passage.source_id != document.source.source_id
+        or passage.source_hash != document.source.sha256
+        or passage.canonical_hash != document.content_hash
+        or any(location.block_id not in blocks for location in passage.spans)
+        or passage.content != "\n\n".join(reconstruct(blocks, s) for s in passage.spans)
+    ):
+        raise ValueError("Stale passage evidence integrity failed")
 
 
 def fitting_end(text: str, start: int, end: int, budget: int) -> int:
@@ -428,28 +536,46 @@ def build_passages(document: CanonicalDocument, labels: IndexRequest) -> list[Pa
                         )
             continue
         kind: Literal["prose", "email", "slack", "code", "table"] = "email" if email else "slack" if slack else "prose"
-        if pending and (metadata != pending_metadata or kind != pending_kind):
-            flush()
         target = SLACK_TARGET_TOKENS if slack else TARGET_TOKENS
-        budget = target - tokens(prefix(metadata)) - 4
         points = [m.end() for m in re.finditer(r"[.!?][\"')\]]*(?:\s+|$)|\n\s*\n", block.content)]
+        regions: list[tuple[int, int, dict[str, object], list[str]]] = [(0, len(block.content), metadata, [])]
+        quoted = quote_start(block.content) if email else None
+        if quoted is not None:
+            # Quoted history repeats earlier messages under this message's sender and date. Keep it searchable
+            # (the original may not be synced) but in separate passages that say whose words they are not.
+            points.append(quoted)
+            regions = [
+                (0, quoted, metadata, []),
+                (
+                    quoted,
+                    len(block.content),
+                    {**metadata, "section": f"{section} / Quoted earlier messages", "quoted": True},
+                    [QUOTED_WARNING],
+                ),
+            ]
         point_set = set(points)
-        long_prose = len(block.content) > 10000 or tokens(block.content) > SOFT_MAX_TOKENS
-        overlap = LONG_PROSE_OVERLAP if kind == "prose" and long_prose else 0
-        for first, last in split_ranges(block.content, 0, len(block.content), budget, points, overlap):
-            location = span(block, first, last)
-            if pending:
-                combined = "\n\n".join(reconstruct(blocks, item) for item in [*pending, location])
-                if tokens(prefix(metadata) + "\n\n" + combined) > target:
-                    flush()
-            pending.append(location)
-            if kind != "code" and (
-                (first > 0 and first not in point_set) or (last < len(block.content) and last not in point_set)
-            ):
-                warning = "Oversized sentence split at a character boundary; refer to its canonical span"
-                if warning not in pending_warnings:
-                    pending_warnings.append(warning)
-            pending_metadata, pending_kind = metadata, kind
+        for region_start, region_end, region_metadata, region_warnings in regions:
+            if pending and (region_metadata != pending_metadata or kind != pending_kind):
+                flush()
+            budget = target - tokens(prefix(region_metadata)) - 4
+            region = block.content[region_start:region_end]
+            long_prose = len(region) > 10000 or tokens(region) > SOFT_MAX_TOKENS
+            overlap = LONG_PROSE_OVERLAP if kind == "prose" and long_prose else 0
+            for first, last in split_ranges(block.content, region_start, region_end, budget, points, overlap):
+                location = span(block, first, last)
+                if pending:
+                    combined = "\n\n".join(reconstruct(blocks, item) for item in [*pending, location])
+                    if tokens(prefix(region_metadata) + "\n\n" + combined) > target:
+                        flush()
+                pending.append(location)
+                if (first > 0 and first not in point_set) or (last < len(block.content) and last not in point_set):
+                    warning = "Oversized sentence split at a character boundary; refer to its canonical span"
+                    if warning not in pending_warnings:
+                        pending_warnings.append(warning)
+                for warning in region_warnings:
+                    if warning not in pending_warnings:
+                        pending_warnings.append(warning)
+                pending_metadata, pending_kind = region_metadata, kind
     flush()
     if not passages:
         if slack:

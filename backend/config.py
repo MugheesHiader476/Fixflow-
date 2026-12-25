@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     grok: GrokConfig = Field(default_factory=GrokConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    # After a chunking/passage-version change, rebuild passage indexes in the background at startup. Old indexes
+    # keep serving until each source's new index commits. False defers the rebuild (old indexes keep serving).
+    passages_rebuild_on_startup: bool = True
 
     @field_validator("fixflow_api_token", mode="before")
     @classmethod

@@ -8,8 +8,11 @@ import time
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.connectors.core import ConnectorError
 from backend.processing.passages import SLACK_TARGET_TOKENS, tokens
+from backend.processing.temporal import TimeIntent, parse_timestamp, query_intent
 from backend.repositories import evidence as repository
+from backend.schemas.agent import GrokConfig
 from backend.schemas.evidence import (
     AnswerDraft,
     EmbeddingConfig,
@@ -22,6 +25,7 @@ from backend.schemas.evidence import (
 from backend.security.policy import redact, validate_disclosure
 from backend.security.runtime import configured_secrets, request_policy
 from backend.services.embeddings import hybrid
+from backend.services.grok import respond
 from backend.services.local_embeddings import EmbeddingUsage
 
 MAX_EVIDENCE = 6
@@ -76,6 +80,32 @@ def add_hit(
     return True
 
 
+RECENCY_BOOST = 0.25
+WINDOW_BOOST = 0.3
+OUTSIDE_WINDOW_PENALTY = 0.2
+
+
+def apply_time_intent(hits: list[EvidenceHit], intent: TimeIntent) -> list[EvidenceHit]:
+    """Re-weight matches by source date: newer first for "latest/current", in-window first for "last week".
+
+    Multiplicative, so it works on lexical scores and on fused reciprocal-rank scores alike, and never lets an
+    unrelated recent passage outrank a strong match by date alone. Undated sources keep their score.
+    """
+    if not hits or not (intent.recency or intent.window):
+        return hits
+    moments = {hit.passage.id: parse_timestamp(hit.passage.metadata.get("date")) for hit in hits}
+    newest = sorted({m for m in moments.values() if m is not None}, reverse=True)
+    adjusted = []
+    for hit in hits:
+        moment, factor = moments[hit.passage.id], 1.0
+        if intent.recency and moment is not None and len(newest) > 1:
+            factor += RECENCY_BOOST * (1 - newest.index(moment) / (len(newest) - 1))
+        if intent.window and moment is not None:
+            factor *= 1 + WINDOW_BOOST if intent.contains(moment) else 1 - OUTSIDE_WINDOW_PENALTY
+        adjusted.append(hit.model_copy(update={"score": hit.score * factor}))
+    return adjusted
+
+
 def evict_weaker(selected: list[EvidenceHit], anchor: EvidenceHit) -> bool:
     """Drop the weakest direct match ranked below `anchor` from another source; False if none qualifies."""
     weaker = [
@@ -92,18 +122,34 @@ def evict_weaker(selected: list[EvidenceHit], anchor: EvidenceHit) -> bool:
     return True
 
 
+# Function words that say nothing about which passage is relevant (a neighbour sharing "the" is not related).
+STOPWORDS = frozenset(
+    [
+        "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do", "does", "for",
+        "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "of", "on", "or",
+        "our", "should", "so", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to",
+        "us", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why", "will", "with", "would",
+        "you", "your",
+    ]
+)
+
+
+def terms(text: str) -> set[str]:
+    return words(text) - STOPWORDS
+
+
 def needs_neighbour(hit: EvidenceHit, question: str) -> bool:
     p = hit.passage
     if p.kind == "slack":
         return True
     if p.kind not in {"prose", "email", "code"}:
         return False
-    terms = words(question) - {"what", "why", "how", "the", "is", "a", "and", "of", "to", "in"}
+    terms_ = terms(question)
     # Expand only a hit touching an edge or a passage explicitly marked as split code.
     if p.warnings:
         return True
     body = re.findall(r"\w+", p.content.casefold())
-    positions = [i for i, word in enumerate(body) if word in terms]
+    positions = [i for i, word in enumerate(body) if word in terms_]
     return bool(positions) and (min(positions) < 20 or max(positions) >= len(body) - 20)
 
 
@@ -127,6 +173,12 @@ async def search(
     matches = await repository.candidates(db, request)
     if request.retrieval == "hybrid":
         matches = await hybrid(db, request, matches, embedding or EmbeddingConfig(), usage, warnings)
+    intent = query_intent(request.question)
+    matches = apply_time_intent(matches, intent)
+    if intent.window:
+        warnings.append(f"Results dated {intent.label} rank first; dates are when a source was sent or last changed.")
+    if (request.after or request.before) and not matches:
+        warnings.append("No dated source matched in that date range; undated sources are excluded by date filters.")
     matches.sort(key=lambda h: (-h.score, h.passage.id))
     # Main matches are reserved first; expansion cannot displace stronger hits.
     for hit in matches:
@@ -154,7 +206,7 @@ async def search(
                 ):
                     continue
                 if extra.reason == "neighbour" and not (
-                    words(extra.passage.content) & words(request.question)
+                    terms(extra.passage.content) & terms(request.question)
                     or extra.passage.spans[0].block_id == hit.passage.spans[-1].block_id
                 ):
                     continue
@@ -171,20 +223,22 @@ async def search(
                 if added and hit.passage.kind != "slack":
                     break
 
-    def reading_order(hit: EvidenceHit) -> tuple[str, ...]:
+    def group(hit: EvidenceHit) -> tuple[str, ...]:
         p = hit.passage
         if p.kind == "slack":
-            return (
-                "slack",
-                str(p.metadata.get("connector_account_id")),
-                str(p.metadata.get("channel_id")),
-                str(p.metadata.get("thread_id")),
-                str(p.metadata.get("message_id")),
-                f"{p.ordinal:05d}",
-            )
-        return ("source", p.source_id, f"{p.ordinal:05d}")
+            return ("slack", str(p.metadata.get("connector_account_id")), str(p.metadata.get("channel_id")),
+                    str(p.metadata.get("thread_id")))
+        return ("source", p.source_id)
 
-    selected.sort(key=reading_order)
+    def within(hit: EvidenceHit) -> tuple[str, ...]:
+        p = hit.passage
+        return (str(p.metadata.get("message_id")), f"{p.ordinal:05d}") if p.kind == "slack" else (f"{p.ordinal:05d}",)
+
+    # Strongest source or thread first (models and readers weigh early evidence most), reading order inside it.
+    strength: dict[tuple[str, ...], float] = {}
+    for hit in selected:
+        strength[group(hit)] = max(strength.get(group(hit), 0.0), hit.score)
+    selected.sort(key=lambda hit: (-strength[group(hit)], group(hit), within(hit)))
     if not await repository.reauthorize(db, request, selected):
         selected = []
     warnings += [
@@ -222,8 +276,17 @@ def empty_evidence(warning: str, model_calls: int = 0, previous: EvidenceResult 
 
 
 async def answer(
-    db: AsyncSession, request: EvidenceRequest, config: EvidenceConfig, embedding: EmbeddingConfig | None = None
+    db: AsyncSession,
+    request: EvidenceRequest,
+    config: EvidenceConfig,
+    embedding: EmbeddingConfig | None = None,
+    chat: GrokConfig | None = None,
 ) -> EvidenceAnswer:
+    """Grounded answer over indexed passages.
+
+    Synthesis uses the dedicated OpenAI Responses settings (EVIDENCE__*) when set, otherwise the chat provider the
+    assistant already uses (Groq or xAI, GROK__*). Either way every claim must quote supplied evidence exactly.
+    """
     if EXACT.search(request.question):
         return EvidenceAnswer(
             status="tool_required",
@@ -247,10 +310,12 @@ async def answer(
             text="Relevant source passages are available below. Synthesis was not requested.",
             evidence=evidence,
         )
-    if not config.api_key or not config.model:
+    use_chat = not (config.api_key and config.model) and chat is not None and chat.configured
+    if not (config.api_key and config.model) and not use_chat:
         return EvidenceAnswer(
             status="generation_unavailable",
-            text="Answer synthesis requires an explicitly configured API key and model. Source evidence is available.",
+            text="Answer synthesis requires a configured chat provider (GROK__*) or EVIDENCE__API_KEY and "
+            "EVIDENCE__MODEL. Source evidence is available.",
             evidence=evidence,
         )
     if not await repository.reauthorize(db, request, evidence.passages):
@@ -263,8 +328,11 @@ async def answer(
     # for the provider. Final authorization starts a fresh database transaction.
     await db.rollback()
     try:
-        draft, input_count, output_count = await generate(request, evidence, config)
-    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+        if use_chat and chat is not None:
+            draft, input_count, output_count = await generate_with_chat(request, evidence, chat)
+        else:
+            draft, input_count, output_count = await generate(request, evidence, config)
+    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError, ConnectorError):
         # No automatic retries, alternate providers, or repair calls can multiply spending.
         evidence.warnings.append(
             "The single synthesis attempt failed, refused or returned invalid citations; no retry was made."
@@ -299,13 +367,28 @@ async def answer(
         evidence=evidence,
         input_tokens=input_count,
         output_tokens=output_count,
-        model=config.model,
+        model=chat.model if use_chat and chat is not None else config.model,
     )
 
 
-async def generate(
-    request: EvidenceRequest, evidence: EvidenceResult, config: EvidenceConfig
-) -> tuple[AnswerDraft, int | None, int | None]:
+def validated_draft(draft: AnswerDraft, evidence: EvidenceResult) -> AnswerDraft:
+    """Every claim cites a supplied passage with an exact, non-empty quote; the status matches the claims."""
+    validate_disclosure(draft.model_dump(mode="json"), configured_secrets())
+    known = {hit.passage.id: hit.passage.content for hit in evidence.passages}
+    if (draft.status == "answered") != bool(draft.claims):
+        raise ValueError("Invalid answer status")
+    for claim in draft.claims:
+        for citation in claim.citations:
+            if (
+                citation.passage_id not in known
+                or not citation.quote.strip()
+                or citation.quote not in known[citation.passage_id]
+            ):
+                raise ValueError("Citation is not exact supplied evidence")
+    return draft
+
+
+def prompt_data(request: EvidenceRequest, evidence: EvidenceResult) -> str:
     request_policy(request.question)
     data = json.dumps(
         {
@@ -319,8 +402,41 @@ async def generate(
         },
         ensure_ascii=False,
     )
-    schema = AnswerDraft.model_json_schema()
     validate_disclosure(data, configured_secrets())
+    return data
+
+
+async def generate_with_chat(
+    request: EvidenceRequest, evidence: EvidenceResult, chat: GrokConfig
+) -> tuple[AnswerDraft, int | None, int | None]:
+    """One forced `grounded_answer` tool call through the configured chat provider; no retries or repair calls."""
+    data = prompt_data(request, evidence)
+    tool: dict[str, object] = {
+        "type": "function",
+        "name": "grounded_answer",
+        "description": "Return the grounded answer: claims with exact quotes from the evidence, and limitations.",
+        "parameters": AnswerDraft.model_json_schema(),
+    }
+    if tokens(INSTRUCTIONS + data + json.dumps(tool)) > 6000:
+        raise ValueError("Prompt exceeds bounded input budget")
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": INSTRUCTIONS},
+        {"role": "user", "content": data},
+    ]
+    evidence.model_calls = 1
+    step = await respond(messages, [tool], chat)
+    call = step.calls[0]
+    if call["name"] != "grounded_answer":
+        raise ValueError("Unexpected synthesis tool")
+    draft = validated_draft(AnswerDraft.model_validate_json(str(call["arguments"])), evidence)
+    return draft, step.input_tokens, step.output_tokens
+
+
+async def generate(
+    request: EvidenceRequest, evidence: EvidenceResult, config: EvidenceConfig
+) -> tuple[AnswerDraft, int | None, int | None]:
+    data = prompt_data(request, evidence)
+    schema = AnswerDraft.model_json_schema()
     if tokens(INSTRUCTIONS + data + json.dumps(schema)) > 6000:
         raise ValueError("Prompt exceeds bounded input budget")
     if config.api_key is None:
@@ -355,21 +471,10 @@ async def generate(
     content = [part for item in payload["output"] if item.get("type") == "message" for part in item.get("content", [])]
     if any(part.get("type") == "refusal" for part in content):
         raise ValueError("Synthesis refused")
-    draft = AnswerDraft.model_validate_json(
-        "".join(part["text"] for part in content if part.get("type") == "output_text")
+    draft = validated_draft(
+        AnswerDraft.model_validate_json("".join(part["text"] for part in content if part.get("type") == "output_text")),
+        evidence,
     )
-    validate_disclosure(draft.model_dump(mode="json"), configured_secrets())
-    known = {hit.passage.id: hit.passage.content for hit in evidence.passages}
-    if (draft.status == "answered") != bool(draft.claims):
-        raise ValueError("Invalid answer status")
-    for claim in draft.claims:
-        for citation in claim.citations:
-            if (
-                citation.passage_id not in known
-                or not citation.quote.strip()
-                or citation.quote not in known[citation.passage_id]
-            ):
-                raise ValueError("Citation is not exact supplied evidence")
     usage = payload.get("usage") or {}
     input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
     for count in (input_tokens, output_tokens):
