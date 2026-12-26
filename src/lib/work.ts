@@ -86,6 +86,28 @@ export interface WorkActivity {
   occurred_at: string;
 }
 
+export interface AgentStep {
+  id: string;
+  run_id: string;
+  role: string;
+  kind: "model" | "tool";
+  name: string;
+  outcome: string;
+  latency_ms: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  created_at: string;
+}
+
+export interface WorkTrace {
+  work_item_id: string;
+  steps: AgentStep[];
+  total_tokens: number;
+  total_latency_ms: number;
+  token_budget: number | null;
+  truncated: boolean;
+}
+
 export const WORK_COLUMNS: { status: WorkStatus; label: string }[] = [
   { status: "proposed", label: "Proposed" },
   { status: "ready", label: "Ready" },
@@ -145,4 +167,7 @@ export function preparePullRequest(id: string): Promise<WorkItemDetail> {
 }
 export function checkWorkItem(id: string): Promise<WorkItemDetail> {
   return apiFetch(`/api/work-items/${encodeURIComponent(id)}/checks`, { method: "POST" });
+}
+export function workTrace(id: string, signal?: AbortSignal): Promise<WorkTrace> {
+  return apiFetch(`/api/work-items/${encodeURIComponent(id)}/trace`, { signal });
 }

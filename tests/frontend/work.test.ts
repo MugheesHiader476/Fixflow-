@@ -44,6 +44,21 @@ describe("work board contracts", () => {
   });
 });
 
+describe("agent trace contracts", () => {
+  const step = {
+    id, run_id: id, role: "researcher", kind: "tool", name: "read_resource", outcome: "ok", latency_ms: 120,
+    input_tokens: null, output_tokens: null, created_at: item.created_at,
+  };
+  const trace = { work_item_id: id, steps: [step], total_tokens: 130, total_latency_ms: 120, token_budget: 300000, truncated: false };
+  it("accepts a work item trace and rejects malformed steps", () => {
+    expect(validResponse(`/api/work-items/${id}/trace`, trace)).toBe(true);
+    expect(validResponse(`/api/work-items/${id}/trace`, { ...trace, token_budget: null })).toBe(true);
+    expect(validResponse(`/api/work-items/${id}/trace`, { ...trace, steps: [{ ...step, kind: "shell" }] })).toBe(false);
+    expect(validResponse(`/api/work-items/${id}/trace`, { ...trace, steps: [{ ...step, latency_ms: -1 }] })).toBe(false);
+    expect(validResponse(`/api/work-items/${id}/trace`, detail)).toBe(false);
+  });
+});
+
 describe("sandbox build contracts", () => {
   const change = {
     id, repository: "acme/payments", base_branch: "main", base_sha: "b".repeat(40), summary: "Fix rounding",
@@ -86,7 +101,7 @@ describe("work board gateway routes", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
   it("allows only the board routes the page uses", async () => {
-    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", "api/work-items/repos", `api/work-items/${id}`]) {
+    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", "api/work-items/repos", `api/work-items/${id}`, `api/work-items/${id}/trace`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`), path)).status).toBe(200);
     }
     for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`,
@@ -94,7 +109,7 @@ describe("work board gateway routes", () => {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(200);
     }
     vi.mocked(fetch).mockClear();
-    for (const path of [`api/work-items/${id}/execute`, "api/work-items/closed", "api/work-items/events",
+    for (const path of [`api/work-items/${id}/execute`, `api/work-items/${id}/trace`, "api/work-items/closed", "api/work-items/events",
       "api/work-items/repos", `api/work-items/repos/${id}/a/b`, "internal/sandbox/jobs/claim"]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(404);
     }

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { useResource } from "@/lib/use-resource";
 import { timeAgo } from "@/lib/utils";
 import { executeWorkflowAction, type WorkflowAction } from "@/lib/agent";
+import { AgentTracePanel } from "@/components/workspace/agent-trace-panel";
 import { CodeChangePanel, SandboxSettings } from "@/components/workspace/code-change-panel";
 import {
   WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, researchWorkItem, runTriage, sandboxRepos,
@@ -254,6 +255,7 @@ export default function BoardPage() {
                 </Button>
               ))}
             </div>
+            <AgentTracePanel key={selected.id} itemId={selected.id} />
             <details className="text-xs text-muted"><summary>History</summary>
               <ul className="mt-2 space-y-1">{selected.events.map((entry) => (
                 <li key={entry.id}>{timeAgo(entry.created_at)}: {entry.actor} {entry.event}
