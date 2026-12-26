@@ -12,15 +12,16 @@ from pydantic import Field, field_validator
 
 from backend.schemas.agent import ActionView
 from backend.schemas.pipeline import Contract
+from backend.schemas.sandbox import CodeChangeView
 from backend.security.policy import validate_text
 
 WorkKind = Literal["bug", "feature", "question", "followup"]
 WorkStatus = Literal["proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected"]
-AgentRole = Literal["assistant", "pm", "researcher", "communicator"]
+AgentRole = Literal["assistant", "pm", "researcher", "communicator", "developer", "tester"]
 WORK_KINDS: tuple[str, ...] = ("bug", "feature", "question", "followup")
 WORK_STATUSES: tuple[str, ...] = ("proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected")
 CLOSED_STATUSES: tuple[str, ...] = ("done", "rejected")
-AGENT_ROLES: tuple[str, ...] = ("assistant", "pm", "researcher", "communicator")
+AGENT_ROLES: tuple[str, ...] = ("assistant", "pm", "researcher", "communicator", "developer", "tester")
 
 
 class WorkBoardConfig(Contract):
@@ -183,3 +184,4 @@ class WorkItemDetail(WorkItemView):
     events: list[WorkLogView]
     runs: list[WorkRunView]
     actions: list[ActionView] = Field(default_factory=list)
+    change: CodeChangeView | None = None

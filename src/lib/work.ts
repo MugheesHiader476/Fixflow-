@@ -38,10 +38,35 @@ export interface WorkRun {
   error: string | null;
   created_at: string;
 }
+export interface SandboxRun {
+  status: "passed" | "failed" | "error" | "timeout";
+  exit_code: number | null;
+  output: string;
+  finished_at: string | null;
+}
+export interface CodeChange {
+  id: string;
+  repository: string;
+  base_branch: string;
+  base_sha: string;
+  summary: string;
+  files: string[];
+  status: "draft" | "testing" | "passed" | "failed" | "opened";
+  last_test: SandboxRun | null;
+  updated_at: string;
+}
+export interface SandboxRepo {
+  account_id: string;
+  resource_id: string;
+  name: string;
+  setup_command: string | null;
+  test_command: string | null;
+}
 export interface WorkItemDetail extends WorkItem {
   events: WorkEvent[];
   runs: WorkRun[];
   actions: WorkflowAction[];
+  change?: CodeChange | null;
 }
 export interface WorkActivity {
   id: string;
@@ -87,4 +112,23 @@ export function workActivity(signal?: AbortSignal): Promise<WorkActivity[]> {
 }
 export function draftReplies(id: string, note: string | null): Promise<WorkItemDetail> {
   return apiFetch(`/api/work-items/${encodeURIComponent(id)}/draft`, { method: "POST", body: JSON.stringify({ note }) });
+}
+export function sandboxRepos(signal?: AbortSignal): Promise<SandboxRepo[]> {
+  return apiFetch("/api/work-items/repos", { signal });
+}
+export function saveSandboxRepo(
+  repo: Pick<SandboxRepo, "account_id" | "resource_id">, commands: { setup_command: string; test_command: string },
+): Promise<SandboxRepo> {
+  const path = `/api/work-items/repos/${encodeURIComponent(repo.account_id)}/${encodeURIComponent(repo.resource_id)}`;
+  return apiFetch(path, { method: "POST", body: JSON.stringify(commands) });
+}
+export function buildWorkItem(
+  id: string, repo: Pick<SandboxRepo, "account_id" | "resource_id">, note: string | null,
+): Promise<WorkItemDetail> {
+  return apiFetch(`/api/work-items/${encodeURIComponent(id)}/build`, {
+    method: "POST", body: JSON.stringify({ account_id: repo.account_id, resource_id: repo.resource_id, note }),
+  });
+}
+export function preparePullRequest(id: string): Promise<WorkItemDetail> {
+  return apiFetch(`/api/work-items/${encodeURIComponent(id)}/pull-request`, { method: "POST" });
 }

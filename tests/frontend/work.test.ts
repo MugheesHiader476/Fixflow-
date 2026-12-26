@@ -44,6 +44,31 @@ describe("work board contracts", () => {
   });
 });
 
+describe("sandbox build contracts", () => {
+  const change = {
+    id, repository: "acme/payments", base_branch: "main", base_sha: "b".repeat(40), summary: "Fix rounding",
+    files: ["src/pay.py", "tests/test_pay.py"], status: "passed",
+    last_test: { status: "passed", exit_code: 0, output: "2 passed", finished_at: item.created_at }, updated_at: item.created_at,
+  };
+  const pullRequest = {
+    ...draft, kind: "github_pull_request",
+    payload: { repository: "acme/payments", base_branch: "main", branch: "fixflow/1111-fix", title: "Fix", body: "Why", files: ["src/pay.py"] },
+  };
+  it("accepts code changes, pull request drafts and repository settings", () => {
+    expect(validResponse(`/api/work-items/${id}/build`, { ...detail, change }, "POST")).toBe(true);
+    expect(validResponse(`/api/work-items/${id}/pull-request`, { ...detail, change, actions: [pullRequest] }, "POST")).toBe(true);
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, change: null })).toBe(true);
+    const repo = { account_id: id, resource_id: "42", name: "acme/payments", setup_command: null, test_command: "pytest -q" };
+    expect(validResponse("/api/work-items/repos", [repo])).toBe(true);
+    expect(validResponse(`/api/work-items/repos/${id}/42`, repo, "POST")).toBe(true);
+    expect(validResponse("/api/work-items/repos", [{ ...repo, name: 3 }])).toBe(false);
+  });
+  it("rejects unknown change and sandbox run states", () => {
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, change: { ...change, status: "merged" } })).toBe(false);
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, change: { ...change, last_test: { status: "ok" } } })).toBe(false);
+  });
+});
+
 describe("work board gateway routes", () => {
   beforeEach(() => {
     vi.stubEnv("CONNECTORS__PUBLIC_URL", "");
@@ -54,14 +79,16 @@ describe("work board gateway routes", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
   it("allows only the board routes the page uses", async () => {
-    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", `api/work-items/${id}`]) {
+    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", "api/work-items/repos", `api/work-items/${id}`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`), path)).status).toBe(200);
     }
-    for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`]) {
+    for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`,
+      `api/work-items/${id}/build`, `api/work-items/${id}/pull-request`, `api/work-items/repos/${id}/42`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(200);
     }
     vi.mocked(fetch).mockClear();
-    for (const path of [`api/work-items/${id}/execute`, "api/work-items/closed", "api/work-items/events"]) {
+    for (const path of [`api/work-items/${id}/execute`, "api/work-items/closed", "api/work-items/events",
+      "api/work-items/repos", `api/work-items/repos/${id}/a/b`, "internal/sandbox/jobs/claim"]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(404);
     }
     expect(fetch).not.toHaveBeenCalled();

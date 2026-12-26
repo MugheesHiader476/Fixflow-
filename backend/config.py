@@ -9,6 +9,7 @@ from backend.connectors.config import ConnectorConfig
 from backend.processing.pipeline.config import PipelineConfig
 from backend.schemas.agent import GrokConfig
 from backend.schemas.evidence import EmbeddingConfig, EvidenceConfig
+from backend.schemas.sandbox import SandboxConfig
 from backend.schemas.work import WorkBoardConfig
 from backend.security.config import SecurityConfig
 
@@ -43,6 +44,7 @@ class Settings(BaseSettings):
     grok: GrokConfig = Field(default_factory=GrokConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     work_board: WorkBoardConfig = Field(default_factory=WorkBoardConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     # After a chunking/passage-version change, rebuild passage indexes in the background at startup. Old indexes
     # keep serving until each source's new index commits. False defers the rebuild (old indexes keep serving).
     passages_rebuild_on_startup: bool = True
