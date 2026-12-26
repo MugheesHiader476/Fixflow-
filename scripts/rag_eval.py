@@ -19,6 +19,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import statistics
 import time
 from dataclasses import asdict, dataclass
@@ -553,17 +554,18 @@ def mean(rows: list[dict[str, object]], key: str) -> float | None:
 def placeholder_connector_settings() -> None:
     """The golden accounts hold placeholder credentials that are never decrypted (snapshot search is local),
     but the worker re-authorizes each account by building its provider adapter, which needs server settings.
-    Fill only unset values, in this process only; a live provider tool fails at the vault, before any request."""
+    Fill only unset values, in this process only; a live provider tool fails at the vault, before any request.
+    Client secrets are random per run, like the private key, so no fixed credential-shaped value is shipped."""
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
     for name, value in {
         "CONNECTORS__GOOGLE_CLIENT_ID": "golden-eval-google",
-        "CONNECTORS__GOOGLE_CLIENT_SECRET": "golden-eval-google",
+        "CONNECTORS__GOOGLE_CLIENT_SECRET": secrets.token_urlsafe(32),
         "CONNECTORS__SLACK_CLIENT_ID": "golden-eval-slack",
-        "CONNECTORS__SLACK_CLIENT_SECRET": "golden-eval-slack",
+        "CONNECTORS__SLACK_CLIENT_SECRET": secrets.token_urlsafe(32),
         "CONNECTORS__GITHUB_CLIENT_ID": "golden-eval-github",
-        "CONNECTORS__GITHUB_CLIENT_SECRET": "golden-eval-github",
+        "CONNECTORS__GITHUB_CLIENT_SECRET": secrets.token_urlsafe(32),
         "CONNECTORS__GITHUB_APP_ID": "1",
         "CONNECTORS__GITHUB_PRIVATE_KEY": private_key.decode(),
         "CONNECTORS__PUBLIC_URL": "https://localhost:3000",
