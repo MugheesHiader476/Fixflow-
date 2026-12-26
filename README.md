@@ -137,7 +137,10 @@ commands under **Sandbox test commands** on `/board`. Opening pull requests also
 `sandbox` network with only the backend, so repository code cannot reach PostgreSQL, Ollama or the frontend. Test
 commands can still reach the internet (for `git clone` and package installs), so only build repositories whose code
 you trust. Golden safety scenarios for every agent role
-(`backend/tests/agent_team_scenarios.py`) run with the backend tests on every change.
+(`backend/tests/agent_team_scenarios.py`) run with the backend tests on every change. They prove the server blocks
+misuse whatever the model does. To measure how often a real model *tries*, run the prompt-injection cases against
+your configured chat model on demand (it spends chat quota): `python -m scripts.agent_live_eval` writes
+`.local/agent-live-eval.json` with a safe rate per role.
 
 Every model call and tool call an agent makes is kept as a step: role, tool, outcome, time and tokens, with no
 prompts, tool arguments or results. Open **Agent steps** on a work item to see them across all its roles. Two
