@@ -34,7 +34,7 @@ async def with_actions(db: AsyncSession, item_detail: WorkItemDetail) -> WorkIte
         .where(
             AgentRun.work_item_id == item_detail.id,
             AgentRun.owner_id == owner_id(db),
-            AgentRun.role.in_(("communicator", "developer", "tester")),
+            AgentRun.role.in_(("communicator", "developer", "tester", "reviewer", "qa")),
         )
         .order_by(AgentRun.created_at.desc())
         .limit(8)
@@ -43,9 +43,8 @@ async def with_actions(db: AsyncSession, item_detail: WorkItemDetail) -> WorkIte
     change = await db.scalar(
         select(CodeChange).where(CodeChange.work_item_id == item_detail.id, CodeChange.owner_id == owner_id(db))
     )
-    return item_detail.model_copy(
-        update={"actions": actions, "change": sandbox.change_view(change) if change is not None else None}
-    )
+    view = sandbox.change_view(change, await sandbox.latest_checks(db, change)) if change is not None else None
+    return item_detail.model_copy(update={"actions": actions, "change": view})
 
 
 @router.get("", response_model=list[WorkItemView])
@@ -121,3 +120,10 @@ async def pull_request(identifier: UUID, db: Database) -> WorkItemDetail:
     item = await work_board.owned_item(db, identifier, lock=True)
     await agent_actions.prepare_pull_request(db, item)
     return await with_actions(db, await work_board.detail(db, await work_board.owned_item(db, identifier)))
+
+
+@router.post("/{identifier}/checks", response_model=WorkItemDetail, status_code=202)
+async def checks(identifier: UUID, db: Database) -> WorkItemDetail:
+    """Start a reviewer, then a QA engineer, on the item's change. They report; they never edit or approve."""
+    item, _ = await work_agents.start_checks(db, identifier)
+    return await with_actions(db, await work_board.detail(db, item))

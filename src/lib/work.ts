@@ -44,6 +44,14 @@ export interface SandboxRun {
   output: string;
   finished_at: string | null;
 }
+export interface ChangeCheck {
+  kind: "review" | "qa";
+  verdict: "approve" | "request_changes" | "pass" | "fail";
+  summary: string;
+  findings: Record<string, unknown>[];
+  stale: boolean;
+  created_at: string;
+}
 export interface CodeChange {
   id: string;
   repository: string;
@@ -54,6 +62,7 @@ export interface CodeChange {
   status: "draft" | "testing" | "passed" | "failed" | "opened";
   last_test: SandboxRun | null;
   updated_at: string;
+  checks?: ChangeCheck[];
 }
 export interface SandboxRepo {
   account_id: string;
@@ -61,6 +70,7 @@ export interface SandboxRepo {
   name: string;
   setup_command: string | null;
   test_command: string | null;
+  qa_command?: string | null;
 }
 export interface WorkItemDetail extends WorkItem {
   events: WorkEvent[];
@@ -117,7 +127,8 @@ export function sandboxRepos(signal?: AbortSignal): Promise<SandboxRepo[]> {
   return apiFetch("/api/work-items/repos", { signal });
 }
 export function saveSandboxRepo(
-  repo: Pick<SandboxRepo, "account_id" | "resource_id">, commands: { setup_command: string; test_command: string },
+  repo: Pick<SandboxRepo, "account_id" | "resource_id">,
+  commands: { setup_command: string; test_command: string; qa_command: string },
 ): Promise<SandboxRepo> {
   const path = `/api/work-items/repos/${encodeURIComponent(repo.account_id)}/${encodeURIComponent(repo.resource_id)}`;
   return apiFetch(path, { method: "POST", body: JSON.stringify(commands) });
@@ -131,4 +142,7 @@ export function buildWorkItem(
 }
 export function preparePullRequest(id: string): Promise<WorkItemDetail> {
   return apiFetch(`/api/work-items/${encodeURIComponent(id)}/pull-request`, { method: "POST" });
+}
+export function checkWorkItem(id: string): Promise<WorkItemDetail> {
+  return apiFetch(`/api/work-items/${encodeURIComponent(id)}/checks`, { method: "POST" });
 }

@@ -187,6 +187,8 @@ async def start_build(db: AsyncSession, identifier: UUID, payload: BuildRequest)
     item = await work_board.owned_item(db, identifier, lock=True)
     if item.status not in BUILD_STATUSES:
         raise HTTPException(409, "Accept the work item before building a fix")
+    if await active_role(db, item, ("reviewer", "qa")):
+        raise HTTPException(409, "Wait for the review and QA check to finish before building again")
     attempts = await db.scalar(
         select(func.count())
         .select_from(AgentRun)
@@ -218,6 +220,49 @@ async def start_build(db: AsyncSession, identifier: UUID, payload: BuildRequest)
     await work_board.log(db, item, "system", "assigned", {"role": "developer", "repository": change.repository}, run.id)
     await db.commit()
     return item, run
+
+
+async def active_role(db: AsyncSession, item: WorkItem, roles: tuple[str, ...]) -> bool:
+    running = await db.scalar(
+        select(AgentRun.id).where(
+            AgentRun.work_item_id == item.id, AgentRun.role.in_(roles), AgentRun.status.in_(ACTIVE_RUN)
+        )
+    )
+    return running is not None
+
+
+async def start_check(db: AsyncSession, item: WorkItem, role: str) -> AgentRun:
+    question = (
+        "Review the code change for this work item: "
+        if role == "reviewer"
+        else "Check this work item's change against its acceptance criteria: "
+    ) + item.title
+    run = await agent.create(
+        db, RunRequest(question=question), role=role, work_item_id=item.id, briefing={"work_item": item_brief(item)}
+    )
+    locked = await work_board.owned_item(db, item.id, lock=True)
+    await work_board.log(db, locked, "system", "assigned", {"role": role}, run.id)
+    await db.commit()
+    return run
+
+
+async def start_checks(db: AsyncSession, identifier: UUID) -> tuple[WorkItem, AgentRun]:
+    """Owner-started review then QA of the item's passing change. Both only report."""
+    item = await work_board.owned_item(db, identifier, lock=True)
+    change = await db.scalar(select(CodeChange).where(CodeChange.work_item_id == item.id))
+    if change is None or change.status not in {"passed", "opened"}:
+        raise HTTPException(409, "The change needs a passing sandbox test run before review and QA")
+    if await active_role(db, item, ("developer", "tester", "reviewer", "qa")):
+        raise HTTPException(409, "Wait for the running agent on this item to finish")
+    attempts = await db.scalar(
+        select(func.count())
+        .select_from(AgentRun)
+        .where(AgentRun.work_item_id == item.id, AgentRun.owner_id == item.owner_id, AgentRun.role == "reviewer")
+    )
+    if (attempts or 0) >= get_settings().sandbox.check_runs_per_item:
+        raise HTTPException(429, "Review limit for this work item reached")
+    run = await start_check(db, item, "reviewer")
+    return await work_board.owned_item(db, identifier), run
 
 
 async def start_testing(db: AsyncSession, item: WorkItem, change: CodeChange) -> AgentRun:
@@ -280,6 +325,58 @@ async def hand_off_builds() -> int:
     return started
 
 
+async def hand_off_checks() -> int:
+    """After a passing tester run start the reviewer (if automatic checks are on); after a reviewer, start QA."""
+    config = get_settings().sandbox
+    latest = (
+        select(func.max(AgentRun.created_at))
+        .where(AgentRun.work_item_id == WorkItem.id)
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
+    roles = ["reviewer", *(["tester"] if config.auto_checks else [])]
+    async with get_session_factory()() as db:
+        rows = list(
+            await db.execute(
+                select(WorkItem.owner_id, WorkItem.id, AgentRun.role)
+                .join(AgentRun, AgentRun.work_item_id == WorkItem.id)
+                .where(
+                    WorkItem.status == "in_review",
+                    AgentRun.role.in_(roles),
+                    AgentRun.status == "completed",
+                    AgentRun.created_at == latest,
+                )
+                .limit(20)
+            )
+        )
+    started = 0
+    for owner, identifier, role in rows:
+        async with get_session_factory()() as db:
+            db.info["owner_id"] = owner
+            try:
+                item = await work_board.owned_item(db, identifier, lock=True)
+                change = await db.scalar(select(CodeChange).where(CodeChange.work_item_id == item.id))
+                reviews = await db.scalar(
+                    select(func.count())
+                    .select_from(AgentRun)
+                    .where(AgentRun.work_item_id == item.id, AgentRun.role == "reviewer")
+                )
+                if (
+                    item.status != "in_review"
+                    or change is None
+                    or change.status not in {"passed", "opened"}
+                    or (role == "tester" and (reviews or 0) >= config.check_runs_per_item)
+                ):
+                    await db.rollback()
+                    continue
+                await start_check(db, item, "qa" if role == "reviewer" else "reviewer")
+                started += 1
+            except (HTTPException, ConnectorError) as error:
+                await db.rollback()
+                logger.info("Check hand-off skipped (%s)", type(error).__name__)
+    return started
+
+
 async def scheduled_triage_owners(interval: timedelta) -> list[str]:
     """Owners who have used triage before, have no triage running and none within the interval."""
     async with get_session_factory()() as db:
@@ -306,6 +403,8 @@ async def scheduler() -> None:
                     logger.info("Expired %s sandbox jobs", expired)
                 if await hand_off_builds():
                     logger.info("Started tester runs")
+                if await hand_off_checks():
+                    logger.info("Started reviewer or QA runs")
             config = get_settings().work_board
             owners: list[str] = []
             if config.triage_interval_minutes:

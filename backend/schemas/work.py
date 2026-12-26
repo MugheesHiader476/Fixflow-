@@ -17,11 +17,20 @@ from backend.security.policy import validate_text
 
 WorkKind = Literal["bug", "feature", "question", "followup"]
 WorkStatus = Literal["proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected"]
-AgentRole = Literal["assistant", "pm", "researcher", "communicator", "developer", "tester"]
+AgentRole = Literal["assistant", "pm", "researcher", "communicator", "developer", "tester", "reviewer", "qa"]
 WORK_KINDS: tuple[str, ...] = ("bug", "feature", "question", "followup")
 WORK_STATUSES: tuple[str, ...] = ("proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected")
 CLOSED_STATUSES: tuple[str, ...] = ("done", "rejected")
-AGENT_ROLES: tuple[str, ...] = ("assistant", "pm", "researcher", "communicator", "developer", "tester")
+AGENT_ROLES: tuple[str, ...] = (
+    "assistant",
+    "pm",
+    "researcher",
+    "communicator",
+    "developer",
+    "tester",
+    "reviewer",
+    "qa",
+)
 
 
 class WorkBoardConfig(Contract):

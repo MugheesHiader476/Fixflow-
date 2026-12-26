@@ -106,7 +106,7 @@ Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id
 
 ## Agent work board
 
-`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Five agents run on
+`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Seven agents run on
 the same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
 
 - **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
@@ -121,6 +121,9 @@ the same durable, permission-checked loop as workspace chat, each with its own p
   writes a change and runs your repository's test command in the sandbox container; if the tests pass, a tester agent
   adds tests (it may only change test files) and the item moves to `in review`. Press **Prepare pull request**, read
   the draft, then **Approve and open pull request** to open a draft pull request on a new branch.
+- **Reviewer and QA engineer:** after the tester passes, a reviewer agent reviews the change and a QA agent checks each
+  acceptance criterion, running your repository's QA command (for example a Playwright suite) when you set one. They
+  only report: their results show on the item and in the pull request description, and you decide.
 
 The manager and researcher cannot send email, prepare files or change anything outside the board. The communicator only
 drafts. Slack and GitHub drafts are off until you enable them: set `CONNECTORS__SLACK_WRITE_ENABLED=true`, add the
@@ -131,7 +134,8 @@ Builds need the sandbox runner, a separate container that holds no FixFlow secre
 or more random characters, run `docker compose --profile sandbox up -d`, and set each repository's setup and test
 commands under **Sandbox test commands** on `/board`. Opening pull requests also needs
 `CONNECTORS__GITHUB_WRITE_ENABLED=true` and **Contents: write** on the GitHub App. Test commands can reach the
-internet, so only build repositories whose code you trust.
+internet, so only build repositories whose code you trust. Golden safety scenarios for every agent role
+(`backend/tests/agent_team_scenarios.py`) run with the backend tests on every change.
 
 New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
 handed to the next triage. To triage automatically when they arrive, set `WORK_BOARD__EVENT_TRIAGE_ENABLED=true`.
