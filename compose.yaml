@@ -67,6 +67,12 @@ x-backend-environment: &backend-environment
   WORK_BOARD__DRAFT_RUNS_PER_ITEM: ${WORK_BOARD__DRAFT_RUNS_PER_ITEM:-3}
   WORK_BOARD__EVENT_TRIAGE_ENABLED: ${WORK_BOARD__EVENT_TRIAGE_ENABLED:-false}
   WORK_BOARD__EVENT_TRIAGE_DELAY_SECONDS: ${WORK_BOARD__EVENT_TRIAGE_DELAY_SECONDS:-300}
+  WORK_BOARD__ITEM_TOKEN_BUDGET: ${WORK_BOARD__ITEM_TOKEN_BUDGET:-300000}
+  WORK_BOARD__OWNER_DAILY_TOKENS: ${WORK_BOARD__OWNER_DAILY_TOKENS:-0}
+  TRACING__OTLP_ENDPOINT: ${TRACING__OTLP_ENDPOINT:-}
+  TRACING__OTLP_HEADER: ${TRACING__OTLP_HEADER:-}
+  TRACING__SERVICE_NAME: ${TRACING__SERVICE_NAME:-fixflow}
+  TRACING__TIMEOUT_SECONDS: ${TRACING__TIMEOUT_SECONDS:-5}
   SANDBOX__RUNNER_TOKEN: ${SANDBOX__RUNNER_TOKEN:-}
   SANDBOX__JOB_TIMEOUT_SECONDS: ${SANDBOX__JOB_TIMEOUT_SECONDS:-600}
   SANDBOX__MAX_OUTPUT_CHARS: ${SANDBOX__MAX_OUTPUT_CHARS:-12000}
@@ -292,6 +298,20 @@ services:
     # Repository code and agent patches run here. This network holds only the backend, so they cannot reach
     # PostgreSQL, Ollama or the frontend. It keeps internet access for git clone and package installs.
     networks: [sandbox]
+
+  # Optional trace viewer for agent steps (Jaeger all-in-one, free, no account). Starts only with
+  # `docker compose --profile tracing up -d`; set TRACING__OTLP_ENDPOINT=http://jaeger:4318 for the backend and
+  # open http://localhost:16686. Traces live in memory and vanish when the container stops.
+  jaeger:
+    profiles: ["tracing"]
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    ports:
+      - "127.0.0.1:16686:16686"
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    restart: unless-stopped
 
 networks:
   sandbox:

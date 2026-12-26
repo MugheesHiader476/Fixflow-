@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -41,7 +42,7 @@ from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
 from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
-from backend.services import agent_actions, agent_files, grok, sandbox, work_board
+from backend.services import agent_actions, agent_files, agent_trace, grok, sandbox, work_board
 from backend.services.access import owner_id
 from backend.services.agent_roles import ROLE_ONLY_TOOLS, instructions, profile, step_limit
 from backend.services.workspace_tools import (
@@ -511,6 +512,46 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
     raise ValueError("Unsupported tool arguments")
 
 
+def trace_step(
+    db: AsyncSession,
+    run: AgentRun,
+    call: dict[str, object] | None,
+    response: grok.GrokStep | None,
+    result: dict[str, object],
+    failure: str | None,
+    delay: float,
+    cancelled: bool,
+    started: float,
+) -> None:
+    """Record this step for the board's trace. A sandbox or indexing wait is recorded once, not on every poll."""
+    if call is not None and (call.get("waiting_job_id") or call.get("waiting_source_id")) and not failure and (
+        result.get("pending_job_id") or result.get("pending_source_id")
+    ):
+        return
+    if failure:
+        outcome = "cancelled" if cancelled else "rate_limited" if delay else "failed"
+    elif call is None:
+        outcome = "ok"
+    elif result == REPEATED_CALL:
+        outcome = "repeated"
+    elif result.get("pending_job_id") or result.get("pending_source_id"):
+        outcome = "waiting"
+    elif result.get("error"):
+        outcome = str(result["error"])
+    else:
+        outcome = "answered" if result.get("finished") else "ok"
+    agent_trace.record(
+        db,
+        run,
+        kind="model" if call is None else "tool",
+        name="chat" if call is None else str(call.get("name") or "tool"),
+        outcome=outcome,
+        started=started,
+        input_tokens=response.input_tokens if response else None,
+        output_tokens=response.output_tokens if response else None,
+    )
+
+
 async def process_step(identifier: UUID) -> None:
     config = get_settings().grok
     token = uuid4()
@@ -554,6 +595,17 @@ async def process_step(identifier: UUID) -> None:
             )
             return
         if call is None:
+            stop = await agent_trace.budget_stop(db, run)
+            if stop is not None:
+                reason, pause = stop
+                if pause:
+                    # A spent daily board budget pauses the run; it resumes once the 24-hour window has room.
+                    run.status, run.error, run.lease_until = "queued", reason, None
+                    run.next_attempt_at = now + timedelta(seconds=pause)
+                else:
+                    run.status, run.run_token, run.error = "failed", None, reason
+                    await work_board.run_stopped(db, run)
+                return
             run.steps += 1
             run.usage = {**run.usage, "model_calls": (run.usage.get("model_calls") or 0) + 1}
         run.status, run.run_token = "running", token
@@ -564,6 +616,7 @@ async def process_step(identifier: UUID) -> None:
     failure: str | None = None
     cancelled = False
     delay = 0.0
+    started = time.monotonic()
     try:
         if call is None:
             try:
@@ -643,6 +696,7 @@ async def process_step(identifier: UUID) -> None:
         if run is None or run.run_token != token or run.status != "running":
             return
         run.run_token, run.lease_until = None, None
+        trace_step(db, run, call, response, result, failure, delay, cancelled, started)
         if failure:
             run.status, run.error = ("cancelled" if cancelled else "queued" if delay else "failed"), failure
             if call is None and not delay:

@@ -18,9 +18,10 @@ from backend.schemas.work import (
     WorkItemCreate,
     WorkItemDetail,
     WorkItemView,
+    WorkTraceView,
     WorkTransition,
 )
-from backend.services import agent, agent_actions, sandbox, work_agents, work_board, work_events
+from backend.services import agent, agent_actions, agent_trace, sandbox, work_agents, work_board, work_events
 from backend.services.access import owner_id
 
 router = APIRouter(prefix="/work-items")
@@ -87,6 +88,13 @@ async def triage(payload: TriageRequest, db: Database) -> RunView:
 @router.get("/{identifier}", response_model=WorkItemDetail)
 async def item(identifier: UUID, db: Database) -> WorkItemDetail:
     return await with_actions(db, await work_board.detail(db, await work_board.owned_item(db, identifier)))
+
+
+@router.get("/{identifier}/trace", response_model=WorkTraceView)
+async def trace(identifier: UUID, db: Database) -> WorkTraceView:
+    """Every model and tool step of every agent run on this item, oldest first: names, outcomes, time and tokens."""
+    item = await work_board.owned_item(db, identifier)
+    return await agent_trace.item_trace(db, owner_id(db), item.id)
 
 
 @router.post("/{identifier}/transition", response_model=WorkItemDetail)

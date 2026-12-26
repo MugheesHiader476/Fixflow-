@@ -139,6 +139,16 @@ commands can still reach the internet (for `git clone` and package installs), so
 you trust. Golden safety scenarios for every agent role
 (`backend/tests/agent_team_scenarios.py`) run with the backend tests on every change.
 
+Every model call and tool call an agent makes is kept as a step: role, tool, outcome, time and tokens, with no
+prompts, tool arguments or results. Open **Agent steps** on a work item to see them across all its roles. Two
+budgets build on them: `WORK_BOARD__ITEM_TOKEN_BUDGET` (default 300,000 tokens per item; past it the item is
+blocked with the reason) and `WORK_BOARD__OWNER_DAILY_TOKENS` (off by default; past it board agents pause until the
+24-hour window has room, and your own chat is never paused). To also send steps to an OpenTelemetry collector, set
+`TRACING__OTLP_ENDPOINT`: `docker compose --profile tracing up -d` starts a local Jaeger, then use
+`TRACING__OTLP_ENDPOINT=http://jaeger:4318` and open http://localhost:16686. A self-hosted Langfuse works too
+(`https://<host>/api/public/otel` with `TRACING__OTLP_HEADER=Authorization=Basic <key pair>`). One work item is one
+trace.
+
 New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
 handed to the next triage. To triage automatically when they arrive, set `WORK_BOARD__EVENT_TRIAGE_ENABLED=true`.
 
