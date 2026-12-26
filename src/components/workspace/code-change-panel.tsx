@@ -4,7 +4,8 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  buildWorkItem, preparePullRequest, saveSandboxRepo, type CodeChange, type SandboxRepo, type WorkItemDetail,
+  buildWorkItem, checkWorkItem, preparePullRequest, saveSandboxRepo, type ChangeCheck, type CodeChange, type SandboxRepo,
+  type WorkItemDetail,
 } from "@/lib/work";
 
 type Act = (key: string, task: () => Promise<WorkItemDetail | null>, done?: string) => Promise<void>;
@@ -14,6 +15,10 @@ const CHANGE_LABEL: Record<CodeChange["status"], string> = {
   draft: "Being written", testing: "Tests running", passed: "Tests passed", failed: "Tests failed", opened: "Pull request opened",
 };
 const INPUT = "rounded-md border border-border bg-panel px-3 py-2 text-sm text-foreground";
+const VERDICT: Record<ChangeCheck["verdict"], string> = {
+  approve: "Approved", request_changes: "Changes requested", pass: "All criteria met", fail: "Criteria not met",
+};
+type Commands = { setup_command: string; test_command: string; qa_command: string };
 
 function repoKey(repo: Pick<SandboxRepo, "account_id" | "resource_id">): string {
   return repo.account_id + "/" + repo.resource_id;
@@ -24,16 +29,31 @@ export function changeTone(status: CodeChange["status"]): "success" | "warning" 
   return status === "failed" ? "warning" : "muted";
 }
 
+function checkTone(entry: ChangeCheck): "success" | "warning" | "muted" {
+  if (entry.stale) return "muted";
+  return entry.verdict === "approve" || entry.verdict === "pass" ? "success" : "warning";
+}
+
+function findingText(finding: Record<string, unknown>): string {
+  if (typeof finding.criterion === "string") {
+    const status = String(finding.status ?? "").replace("_", " ");
+    const evidence = typeof finding.evidence === "string" && finding.evidence ? ": " + finding.evidence : "";
+    return finding.criterion + " (" + status + ")" + evidence;
+  }
+  const place = typeof finding.path === "string" && finding.path ? finding.path + ": " : "";
+  return "[" + String(finding.severity ?? "") + "] " + place + String(finding.comment ?? "");
+}
+
 /** The owner's setup and test commands per connected GitHub repository. Agents can never change these. */
 export function SandboxSettings({ repos, onSaved }: { repos: SandboxRepo[]; onSaved: () => void }) {
-  const [drafts, setDrafts] = useState<Record<string, { setup_command: string; test_command: string }>>({});
+  const [drafts, setDrafts] = useState<Record<string, Commands>>({});
   const [saving, setSaving] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   if (!repos.length) return null;
-  const value = (repo: SandboxRepo) => drafts[repoKey(repo)] ?? {
-    setup_command: repo.setup_command ?? "", test_command: repo.test_command ?? "",
+  const value = (repo: SandboxRepo): Commands => drafts[repoKey(repo)] ?? {
+    setup_command: repo.setup_command ?? "", test_command: repo.test_command ?? "", qa_command: repo.qa_command ?? "",
   };
-  const update = (repo: SandboxRepo, field: "setup_command" | "test_command", text: string) =>
+  const update = (repo: SandboxRepo, field: keyof Commands, text: string) =>
     setDrafts((current) => ({ ...current, [repoKey(repo)]: { ...value(repo), [field]: text } }));
   const save = async (repo: SandboxRepo) => {
     setSaving(repoKey(repo)); setMessage(null);
@@ -52,6 +72,7 @@ export function SandboxSettings({ repos, onSaved }: { repos: SandboxRepo[]; onSa
       <summary className="text-muted">Sandbox test commands for developer agents ({repos.length} repositories)</summary>
       <p className="mt-2 text-xs text-muted">
         Builds run these commands in the separate sandbox container, never in the backend. Agents cannot change them.
+        The QA engineer runs the QA command, for example an end-to-end browser suite, when you set one.
       </p>
       <ul className="mt-2 space-y-3">{repos.map((repo) => (
         <li key={repoKey(repo)} className="flex flex-wrap items-end gap-2">
@@ -63,6 +84,10 @@ export function SandboxSettings({ repos, onSaved }: { repos: SandboxRepo[]; onSa
           <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs text-muted">Test command
             <input value={value(repo).test_command} maxLength={500} className={INPUT} placeholder="pytest -q"
               onChange={(event) => update(repo, "test_command", event.target.value)} />
+          </label>
+          <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs text-muted">QA command (optional)
+            <input value={value(repo).qa_command} maxLength={500} className={INPUT} placeholder="npx playwright test"
+              onChange={(event) => update(repo, "qa_command", event.target.value)} />
           </label>
           <Button size="sm" loading={saving === repoKey(repo)} disabled={!value(repo).test_command.trim()}
             onClick={() => void save(repo)}>Save</Button>
@@ -100,6 +125,28 @@ export function CodeChangePanel({ item, repos, busy, act }: {
             </summary>
               <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-background p-2">{change.last_test.output}</pre>
             </details>
+          )}
+          {(change.checks ?? []).map((entry) => (
+            <div key={entry.kind} className="mt-2 rounded border border-border p-2 text-xs">
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{entry.kind === "review" ? "Code review" : "QA check"}</span>
+                <Badge tone={checkTone(entry)}>{VERDICT[entry.verdict]}</Badge>
+                {entry.stale && <span className="text-muted">for an earlier version of the change</span>}
+              </span>
+              <p className="mt-1 whitespace-pre-wrap">{entry.summary}</p>
+              {entry.findings.length > 0 && (
+                <ul className="mt-1 list-disc pl-5">{entry.findings.map((finding, index) => (
+                  <li key={index}>{findingText(finding)}</li>
+                ))}</ul>
+              )}
+            </div>
+          ))}
+          {(change.status === "passed" || change.status === "opened") && (
+            <Button size="sm" variant="ghost" className="mt-2 mr-2" loading={busy === "checks"}
+              onClick={() => void act("checks", () => checkWorkItem(item.id),
+                "The reviewer agent is reading the change. A QA agent checks the acceptance criteria next.")}>
+              Run review and QA
+            </Button>
           )}
           {change.status === "passed" && !hasDraft && (
             <Button size="sm" className="mt-2" loading={busy === "pull-request"}

@@ -49,14 +49,23 @@ function sandboxRun(value: unknown): boolean {
     && (value.exit_code === null || Number.isInteger(value.exit_code)) && text(value.output)
     && optionalText(value.finished_at);
 }
+const CHECK_KINDS = ["review", "qa"];
+const VERDICTS = ["approve", "request_changes", "pass", "fail"];
+function check(value: unknown): boolean {
+  return record(value) && CHECK_KINDS.includes(String(value.kind)) && VERDICTS.includes(String(value.verdict))
+    && text(value.summary) && Array.isArray(value.findings) && value.findings.every(record)
+    && typeof value.stale === "boolean" && text(value.created_at);
+}
 function change(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.repository) && text(value.base_branch) && text(value.base_sha)
     && text(value.summary) && strings(value.files) && CHANGE_STATUSES.includes(String(value.status))
-    && (value.last_test === null || sandboxRun(value.last_test)) && text(value.updated_at);
+    && (value.last_test === null || sandboxRun(value.last_test)) && text(value.updated_at)
+    && (value.checks === undefined || (Array.isArray(value.checks) && value.checks.length <= 4 && value.checks.every(check)));
 }
 function repo(value: unknown): boolean {
   return record(value) && text(value.account_id) && text(value.resource_id) && text(value.name)
-    && optionalText(value.setup_command) && optionalText(value.test_command);
+    && optionalText(value.setup_command) && optionalText(value.test_command)
+    && (value.qa_command === undefined || optionalText(value.qa_command));
 }
 function detail(value: unknown): boolean {
   return item(value) && Array.isArray(value.events) && value.events.every(event)

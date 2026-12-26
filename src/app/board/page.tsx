@@ -115,7 +115,8 @@ export default function BoardPage() {
           action={<Button size="sm" onClick={refresh} loading={open.loading}>Refresh</Button>}>
           A manager agent turns recent activity in your connected apps into proposed items. Accept the ones that matter,
           let a researcher agent gather the evidence, a developer and a tester agent write and test a fix in a sandbox,
-          and a communicator agent draft the replies. Nothing is sent or opened until you approve the exact draft.
+          a reviewer and a QA agent check it, and a communicator agent draft the replies. Nothing is sent or opened
+          until you approve the exact draft.
         </PageHeading>
 
         <section aria-label="Board controls" className="flex flex-wrap items-end gap-3">

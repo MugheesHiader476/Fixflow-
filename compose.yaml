@@ -73,6 +73,8 @@ x-backend-environment: &backend-environment
   SANDBOX__MAX_PATCH_FILES: ${SANDBOX__MAX_PATCH_FILES:-20}
   SANDBOX__MAX_PATCH_BYTES: ${SANDBOX__MAX_PATCH_BYTES:-400000}
   SANDBOX__BUILD_RUNS_PER_ITEM: ${SANDBOX__BUILD_RUNS_PER_ITEM:-3}
+  SANDBOX__CHECK_RUNS_PER_ITEM: ${SANDBOX__CHECK_RUNS_PER_ITEM:-3}
+  SANDBOX__AUTO_CHECKS: ${SANDBOX__AUTO_CHECKS:-true}
   CONNECTORS__PUBLIC_URL: ${CONNECTORS__PUBLIC_URL:-http://localhost:3000}
   CONNECTORS__VAULT_KEY: ${CONNECTORS__VAULT_KEY:-}
   CONNECTORS__VAULT_PREVIOUS_KEYS: ${CONNECTORS__VAULT_PREVIOUS_KEYS:-[]}
@@ -278,7 +280,7 @@ services:
       backend:
         condition: service_healthy
     read_only: true
-    tmpfs: [/tmp:size=2g, /home/runner:size=512m]
+    tmpfs: [/tmp:size=2g, /home/runner:size=1g]
     cpus: 2
     mem_limit: 2g
     pids_limit: 512

@@ -38,7 +38,7 @@ from backend.schemas.agent import (
 from backend.schemas.connectors import Provider, Selection
 from backend.schemas.evidence import EvidenceRequest
 from backend.schemas.pipeline import Contract, digest
-from backend.schemas.sandbox import ProposePatch, RunTests
+from backend.schemas.sandbox import ProposePatch, ReadChange, RunQa, RunTests, SubmitQaReport, SubmitReview
 from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.services import evidence
 from backend.services.connector_sources import asset_path, discard_unreferenced, register, reusable_file
@@ -145,7 +145,23 @@ CODE_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
         "Run the owner's setup and test commands on the change in the isolated sandbox and wait for the result.",
     ),
 }
-ROLE_TOOL_MODELS = {**BOARD_TOOL_MODELS, **OUTBOX_TOOL_MODELS, **CODE_TOOL_MODELS}
+# Reviewer and QA tools: they read the change and record a report; they cannot edit code or approve anything.
+CHECK_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
+    "read_change": (
+        ReadChange,
+        "Read the change under review: its files, diff, last test run and the work item's acceptance criteria.",
+    ),
+    "run_qa": (
+        RunQa,
+        "Run the owner's QA command (for example an end-to-end browser suite) on the change in the sandbox and wait.",
+    ),
+    "submit_review": (SubmitReview, "Record your code review of the current change version, once."),
+    "submit_qa_report": (
+        SubmitQaReport,
+        "Record whether each acceptance criterion is met, not met or unverified, with evidence, once.",
+    ),
+}
+ROLE_TOOL_MODELS = {**BOARD_TOOL_MODELS, **OUTBOX_TOOL_MODELS, **CODE_TOOL_MODELS, **CHECK_TOOL_MODELS}
 
 
 def tool_model(name: str) -> tuple[type[BaseModel], str] | None:

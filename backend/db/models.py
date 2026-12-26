@@ -385,7 +385,8 @@ class AgentRun(Owned, Timestamped, Base):
     __table_args__ = (
         CheckConstraint("status IN ('queued','running','completed','failed','cancelled')", name="ck_agent_run_status"),
         CheckConstraint(
-            "role IN ('assistant','pm','researcher','communicator','developer','tester')", name="ck_agent_run_role"
+            "role IN ('assistant','pm','researcher','communicator','developer','tester','reviewer','qa')",
+            name="ck_agent_run_role",
         ),
         Index("ix_agent_runs_pending", "status", "next_attempt_at"),
     )
@@ -528,6 +529,8 @@ class SandboxRepo(Owned, Timestamped, Base):
     resource_id: Mapped[str] = mapped_column(String(100))
     setup_command: Mapped[str] = mapped_column(String(500), default="", server_default="")
     test_command: Mapped[str] = mapped_column(String(500))
+    # Optional end-to-end check for the QA engineer, for example a Playwright suite against a preview server.
+    qa_command: Mapped[str] = mapped_column(String(500), default="", server_default="")
 
 
 class CodeChange(Owned, Timestamped, Base):
@@ -560,11 +563,13 @@ class SandboxJob(Owned, Timestamped, Base):
         CheckConstraint(
             "status IN ('queued','running','passed','failed','error','timeout')", name="ck_sandbox_job_status"
         ),
+        CheckConstraint("kind IN ('test','qa')", name="ck_sandbox_job_kind"),
         Index("ix_sandbox_jobs_queue", "status", "created_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     change_id: Mapped[UUID] = mapped_column(ForeignKey("code_changes.id", ondelete="CASCADE"), index=True)
     run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+    kind: Mapped[str] = mapped_column(String(10), default="test", server_default="test")
     files_hash: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(20), default="queued", server_default="queued")
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -572,3 +577,21 @@ class SandboxJob(Owned, Timestamped, Base):
     output: Mapped[str] = mapped_column(Text, default="", server_default="")
     diff: Mapped[str] = mapped_column(Text, default="", server_default="")
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ChangeCheck(Owned, Timestamped, Base):
+    """A reviewer's review or a QA engineer's acceptance report on one exact version of a code change."""
+
+    __tablename__ = "change_checks"
+    __table_args__ = (
+        CheckConstraint("kind IN ('review','qa')", name="ck_change_check_kind"),
+        CheckConstraint("verdict IN ('approve','request_changes','pass','fail')", name="ck_change_check_verdict"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    change_id: Mapped[UUID] = mapped_column(ForeignKey("code_changes.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+    kind: Mapped[str] = mapped_column(String(10))
+    verdict: Mapped[str] = mapped_column(String(20))
+    summary: Mapped[str] = mapped_column(Text)
+    findings: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list, server_default="[]")
+    files_hash: Mapped[str] = mapped_column(String(64))

@@ -3,6 +3,13 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends git nodejs npm ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# System libraries for headless Chromium, so a repository's QA command can run Playwright end-to-end tests.
+# The browser itself is downloaded by the repository's own setup command (for example npx playwright install
+# chromium). Build with --build-arg QA_BROWSER_DEPS=false to leave them out.
+ARG QA_BROWSER_DEPS=true
+RUN if [ "$QA_BROWSER_DEPS" = "true" ]; then \
+      npx -y playwright@1.62.1 install-deps chromium && rm -rf /var/lib/apt/lists/* /root/.npm; \
+    fi
 WORKDIR /runner
 COPY backend/sandbox/runner.py ./runner.py
 RUN useradd --uid 10002 --create-home runner

@@ -63,6 +63,13 @@ describe("sandbox build contracts", () => {
     expect(validResponse(`/api/work-items/repos/${id}/42`, repo, "POST")).toBe(true);
     expect(validResponse("/api/work-items/repos", [{ ...repo, name: 3 }])).toBe(false);
   });
+  it("accepts review and QA results and rejects unknown verdicts", () => {
+    const review = { kind: "review", verdict: "request_changes", summary: "One problem", findings: [{ path: "src/pay.py", severity: "major", comment: "Rounds twice" }], stale: false, created_at: item.created_at };
+    const qa = { kind: "qa", verdict: "pass", summary: "All met", findings: [{ criterion: "Tests pass", status: "met", evidence: "2 passed" }], stale: true, created_at: item.created_at };
+    expect(validResponse(`/api/work-items/${id}/checks`, { ...detail, change: { ...change, checks: [review, qa] } }, "POST")).toBe(true);
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, change: { ...change, checks: [{ ...review, verdict: "lgtm" }] } })).toBe(false);
+    expect(validResponse("/api/work-items/repos", [{ account_id: id, resource_id: "42", name: "a/b", setup_command: null, test_command: "pytest", qa_command: "npx playwright test" }])).toBe(true);
+  });
   it("rejects unknown change and sandbox run states", () => {
     expect(validResponse(`/api/work-items/${id}`, { ...detail, change: { ...change, status: "merged" } })).toBe(false);
     expect(validResponse(`/api/work-items/${id}`, { ...detail, change: { ...change, last_test: { status: "ok" } } })).toBe(false);
@@ -83,7 +90,7 @@ describe("work board gateway routes", () => {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`), path)).status).toBe(200);
     }
     for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`,
-      `api/work-items/${id}/build`, `api/work-items/${id}/pull-request`, `api/work-items/repos/${id}/42`]) {
+      `api/work-items/${id}/build`, `api/work-items/${id}/pull-request`, `api/work-items/${id}/checks`, `api/work-items/repos/${id}/42`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(200);
     }
     vi.mocked(fetch).mockClear();

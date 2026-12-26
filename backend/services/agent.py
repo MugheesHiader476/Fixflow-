@@ -36,7 +36,7 @@ from backend.schemas.agent import (
 )
 from backend.schemas.connectors import Selection
 from backend.schemas.pipeline import digest
-from backend.schemas.sandbox import ProposePatch, RunTests
+from backend.schemas.sandbox import ProposePatch, ReadChange, RunQa, RunTests, SubmitQaReport, SubmitReview
 from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
 from backend.security.prompt import SYSTEM_PROMPT
@@ -480,6 +480,14 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
         return await sandbox.propose_patch(ctx, args)
     if isinstance(args, RunTests):
         return await sandbox.run_tests(ctx, args)
+    if isinstance(args, ReadChange):
+        return await sandbox.read_change(ctx, args)
+    if isinstance(args, RunQa):
+        return await sandbox.run_qa(ctx, args)
+    if isinstance(args, SubmitReview):
+        return await sandbox.submit_review(ctx, args)
+    if isinstance(args, SubmitQaReport):
+        return await sandbox.submit_qa_report(ctx, args)
     if isinstance(args, Finish):
         validate_disclosure(args.model_dump(mode="json"), configured_secrets())
         await authorize(ctx, native=True)
@@ -517,7 +525,7 @@ async def process_step(identifier: UUID) -> None:
             run.status, run.error = "failed", "Grok model/key configuration is missing or changed"
             return
         run_seconds = config.run_timeout_seconds
-        if run.role in {"developer", "tester"}:
+        if run.role in {"developer", "tester", "qa"}:
             # Sandbox test runs take minutes each; allow a few on top of the model time.
             run_seconds += 3 * get_settings().sandbox.job_timeout_seconds
         if now - run.created_at > timedelta(seconds=run_seconds):

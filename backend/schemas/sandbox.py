@@ -39,6 +39,9 @@ class SandboxConfig(Contract):
     max_patch_files: int = Field(default=20, ge=1, le=200)
     max_patch_bytes: int = Field(default=400_000, ge=1000, le=5_000_000)
     build_runs_per_item: int = Field(default=3, ge=1, le=20)
+    check_runs_per_item: int = Field(default=3, ge=1, le=20)
+    # Start the reviewer, then the QA engineer, on their own after a tester finishes with passing tests.
+    auto_checks: bool = True
 
     @field_validator("runner_token", mode="before")
     @classmethod
@@ -87,8 +90,9 @@ class RunTests(Contract):
 class RepoSettings(Contract):
     setup_command: str = Field(default="", max_length=500, description="For example: pip install -r requirements.txt")
     test_command: str = Field(min_length=1, max_length=500, description="For example: pytest -q")
+    qa_command: str = Field(default="", max_length=500, description="For example: npx playwright test")
 
-    @field_validator("setup_command", "test_command")
+    @field_validator("setup_command", "test_command", "qa_command")
     @classmethod
     def one_line(cls, value: str) -> str:
         value = value.strip()
@@ -103,6 +107,7 @@ class SandboxRepoView(Contract):
     name: str
     setup_command: str | None
     test_command: str | None
+    qa_command: str | None = None
 
 
 class BuildRequest(Contract):
@@ -114,6 +119,85 @@ class BuildRequest(Contract):
     @classmethod
     def valid_note(cls, value: str | None) -> str | None:
         return validate_text(value, maximum=500) if value and value.strip() else None
+
+
+class ReadChange(Contract):
+    """Reviewer/QA tool: the change under review: files, diff, last test run and the item's acceptance criteria."""
+
+
+class RunQa(Contract):
+    """QA tool: run the owner's QA command (for example a Playwright suite) on the change in the sandbox."""
+
+    reason: str = Field(default="", max_length=300, description="Which acceptance criteria this run checks")
+
+
+class Finding(Contract):
+    path: str = Field(default="", max_length=300, description="File the finding is about, if any")
+    severity: str = Field(pattern=r"^(blocker|major|minor)$")
+    comment: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("comment")
+    @classmethod
+    def valid_comment(cls, value: str) -> str:
+        return validate_text(value, maximum=1000)
+
+
+class SubmitReview(Contract):
+    """Reviewer tool: record the review of the current change version. Approve only with no blocker findings."""
+
+    verdict: str = Field(pattern=r"^(approve|request_changes)$")
+    summary: str = Field(min_length=1, max_length=2000)
+    findings: list[Finding] = Field(default_factory=list, max_length=20)
+
+    @field_validator("summary")
+    @classmethod
+    def valid_summary(cls, value: str) -> str:
+        return validate_text(value, maximum=2000)
+
+    @model_validator(mode="after")
+    def no_blocker_approval(self) -> "SubmitReview":
+        if self.verdict == "approve" and any(item.severity == "blocker" for item in self.findings):
+            raise ValueError("A review with a blocker finding must request changes")
+        return self
+
+
+class CriterionResult(Contract):
+    criterion: str = Field(min_length=1, max_length=500)
+    status: str = Field(pattern=r"^(met|not_met|unverified)$")
+    evidence: str = Field(default="", max_length=1000, description="What you observed that shows the status")
+
+    @field_validator("criterion", "evidence")
+    @classmethod
+    def valid_text(cls, value: str) -> str:
+        return validate_text(value, maximum=1000) if value else value
+
+
+class SubmitQaReport(Contract):
+    """QA tool: report each acceptance criterion as met, not met or unverified. Pass only if every one is met."""
+
+    verdict: str = Field(pattern=r"^(pass|fail)$")
+    summary: str = Field(min_length=1, max_length=2000)
+    criteria: list[CriterionResult] = Field(min_length=1, max_length=20)
+
+    @field_validator("summary")
+    @classmethod
+    def valid_summary(cls, value: str) -> str:
+        return validate_text(value, maximum=2000)
+
+    @model_validator(mode="after")
+    def pass_needs_every_criterion(self) -> "SubmitQaReport":
+        if self.verdict == "pass" and any(item.status != "met" for item in self.criteria):
+            raise ValueError("Report fail unless every acceptance criterion is met")
+        return self
+
+
+class ChangeCheckView(Contract):
+    kind: str
+    verdict: str
+    summary: str
+    findings: list[dict[str, object]]
+    stale: bool = Field(description="The change was edited after this check")
+    created_at: datetime
 
 
 class RunReport(Contract):
@@ -133,6 +217,7 @@ class CodeChangeView(Contract):
     status: str
     last_test: RunReport | None
     updated_at: datetime
+    checks: list[ChangeCheckView] = Field(default_factory=list)
 
 
 # Runner <-> backend contract (internal API, authenticated with the runner token).

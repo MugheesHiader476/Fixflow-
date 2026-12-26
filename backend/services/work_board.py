@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError, string
-from backend.db.models import AgentRun, CodeChange, ConnectorAccount, WorkItem, WorkItemEvent
+from backend.db.models import AgentRun, ChangeCheck, CodeChange, ConnectorAccount, WorkItem, WorkItemEvent
 from backend.db.session import get_session_factory
 from backend.schemas.agent import Finish
 from backend.schemas.work import (
@@ -369,6 +369,9 @@ async def propose(ctx: Context, args: ProposeWorkItem) -> dict[str, object]:
 
 
 async def run_finished(db: AsyncSession, run: AgentRun) -> None:
+    if run.role in {"reviewer", "qa"} and run.work_item_id is not None:
+        await check_run_finished(db, run)
+        return
     if run.role == "communicator" and run.work_item_id is not None:
         item = await db.scalar(
             select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id)
@@ -406,6 +409,28 @@ async def run_finished(db: AsyncSession, run: AgentRun) -> None:
     await system_transition(db, item, "in_review", "researcher", {}, run.id)
 
 
+async def check_run_finished(db: AsyncSession, run: AgentRun) -> None:
+    """Reviewer and QA runs report on the item; they never change its status."""
+    item = await db.scalar(select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id))
+    if item is None:
+        return
+    check = await db.scalar(
+        select(ChangeCheck).where(ChangeCheck.run_id == run.id).order_by(ChangeCheck.created_at.desc()).limit(1)
+    )
+    answer = Finish.model_validate(run.answer) if run.answer else None
+    await log(
+        db,
+        item,
+        run.role,
+        "review" if run.role == "reviewer" else "qa",
+        {
+            "verdict": check.verdict if check is not None else "none",
+            "summary": (check.summary if check is not None else answer.answer if answer else "")[:2000],
+        },
+        run.id,
+    )
+
+
 async def code_run_finished(db: AsyncSession, item: WorkItem, run: AgentRun, answer: Finish | None) -> None:
     """Developer done: tester takes over only if the change passed. Tester done: the owner reviews."""
     change = await db.scalar(
@@ -436,6 +461,14 @@ async def code_run_finished(db: AsyncSession, item: WorkItem, run: AgentRun, ans
 
 
 async def run_stopped(db: AsyncSession, run: AgentRun) -> None:
+    if run.role in {"reviewer", "qa"} and run.work_item_id is not None:
+        item = await db.scalar(
+            select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id)
+        )
+        if item is not None:
+            reason = (run.error or f"The {run.role} run stopped")[:300]
+            await log(db, item, "system", "check_stopped", {"role": run.role, "reason": reason}, run.id)
+        return
     if run.role not in WORKING_ROLES or run.work_item_id is None:
         return
     item = await db.scalar(

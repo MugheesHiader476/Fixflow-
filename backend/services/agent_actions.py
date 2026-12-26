@@ -15,6 +15,7 @@ from backend.schemas.pipeline import digest
 from backend.security.policy import POLICY_VERSION, PolicyViolation, outbound_email, validate_disclosure, validate_text
 from backend.security.rates import email_dispatch, outbound_dispatch
 from backend.security.runtime import configured_secrets, request_policy
+from backend.services import sandbox
 from backend.services.workspace_tools import Context, authorize, connection, ensure_mutable, lock_authority
 
 
@@ -255,10 +256,16 @@ async def prepare_pull_request(db: AsyncSession, item: WorkItem) -> AgentAction:
         raise HTTPException(409, "No finished developer or tester run produced this change")
     slug = "-".join(word for word in "".join(c if c.isalnum() else " " for c in item.title.lower()).split()[:6])
     report = change.last_test or {}
+    checks = [
+        f"{'Review' if check.kind == 'review' else 'QA'}: {check.verdict.replace('_', ' ')}. {check.summary[:600]}"
+        for check in await sandbox.latest_checks(db, change)
+        if check.files_hash == change.files_hash
+    ]
     body = (
         f"{change.summary}\n\nWork item: {item.title}\n\n"
         f"Sandbox test run: {report.get('status', 'unknown')} (exit code {report.get('exit_code')}).\n\n"
-        "Drafted by FixFlow's developer and tester agents and opened after the owner's approval."
+        + "".join(line + "\n\n" for line in checks)
+        + "Drafted by FixFlow's agents and opened after the owner's approval."
     )
     payload: dict[str, object] = {
         "resource_id": change.resource_id,
