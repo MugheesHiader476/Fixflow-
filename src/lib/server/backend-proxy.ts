@@ -2,6 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { applicationOrigin, isCrossOriginWrite } from "./application-origin";
 import { requestTimeoutMs } from "../request-timeout";
+import { declaresOversizedBody } from "./request-limits";
 
 const UUID = "[0-9a-fA-F-]{36}";
 const PROVIDER = "(gmail|github|google_drive|slack)";
@@ -52,8 +53,7 @@ export async function proxyBackend(request: Request, path: string) {
     const headers = new Headers({ Authorization: `Bearer ${token}`, "X-FixFlow-User-Id": userId });
     const contentType = request.headers.get("Content-Type");
     if (contentType) headers.set("Content-Type", contentType);
-    const length = request.headers.get("Content-Length");
-    if (length && Number(length) > 52 * 1024 * 1024) return NextResponse.json({ error: "Request exceeds upload limit" }, { status: 413 });
+    if (declaresOversizedBody(request)) return NextResponse.json({ error: "Request exceeds upload limit" }, { status: 413 });
     const upstream = await fetch(`${apiUrl.replace(/\/$/, "")}/${target}${query}`, {
       method: request.method,
       headers,

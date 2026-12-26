@@ -18,7 +18,9 @@ const nextConfig: NextConfig = {
     }];
   },
   experimental: {
-    // Clerk proxy clones upload bodies; preserve the existing 50 MiB file limit plus multipart overhead.
+    // Clerk proxy clones upload bodies and cuts them at this size without an error. src/proxy.ts therefore
+    // refuses larger declared bodies (413) and gateway writes with no length (411) before this cut can happen.
+    // Keep it equal to MAX_GATEWAY_BODY_BYTES in src/lib/server/request-limits.ts.
     proxyClientMaxBodySize: 52 * 1024 * 1024,
     // The CLI type checker loses captured output under Node.js 24, causing
     // `next build` to fail before compilation. TypeScript 5 exposes the stable
