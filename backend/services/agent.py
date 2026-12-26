@@ -23,6 +23,8 @@ from backend.db.models import AgentAction, AgentFile, AgentRun, ConnectorAccount
 from backend.db.session import get_session_factory
 from backend.schemas.agent import (
     DraftEmail,
+    DraftGitHubComment,
+    DraftSlackMessage,
     Finish,
     Material,
     PrepareFile,
@@ -40,7 +42,7 @@ from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
 from backend.services import agent_actions, agent_files, grok, work_board
 from backend.services.access import owner_id
-from backend.services.agent_roles import BOARD_TOOLS, instructions, profile, step_limit
+from backend.services.agent_roles import ROLE_ONLY_TOOLS, instructions, profile, step_limit
 from backend.services.workspace_tools import (
     ACTIVE,
     Context,
@@ -142,7 +144,20 @@ def context(run: AgentRun) -> Context:
 
 
 def offered_tools(ctx: Context) -> list[dict[str, object]]:
-    return tool_definitions(ctx.request.email_enabled, ctx.providers(), profile(ctx.role).tools)
+    connectors = get_settings().connectors
+    disabled = {
+        name
+        for name, enabled in (
+            ("draft_slack_message", connectors.slack_write_enabled),
+            ("draft_github_comment", connectors.github_write_enabled),
+        )
+        if not enabled
+    }
+    return [
+        tool
+        for tool in tool_definitions(ctx.request.email_enabled, ctx.providers(), profile(ctx.role).tools)
+        if tool["name"] not in disabled
+    ]
 
 
 async def owned(db: AsyncSession, identifier: UUID) -> AgentRun:
@@ -182,8 +197,11 @@ async def create(
 ) -> AgentRun:
     """Admit one durable run. Board roles are server-started, read-only and never follow up a chat."""
     config = get_settings().grok
-    if role != "assistant" and (request.email_enabled or request.parent_run_id or request.allowed_recipients):
-        raise HTTPException(422, "Board agents cannot send email or continue a chat")
+    if role != "assistant" and (
+        request.parent_run_id or request.allowed_recipients or request.action_mode != "draft"
+        or (request.email_enabled and role != "communicator")
+    ):
+        raise HTTPException(422, "Board agents only draft, never send automatically, and cannot continue a chat")
     await reserve("agent-run:" + owner_id(db), 60, config.requests_per_minute)
     try:
         request_policy(request.question)
@@ -386,7 +404,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
     if spec is None:
         raise ValueError("Unknown workspace tool")
     allowed = profile(ctx.role).tools
-    if (allowed is None and name in BOARD_TOOLS) or (allowed is not None and name not in allowed):
+    if (allowed is None and name in ROLE_ONLY_TOOLS) or (allowed is not None and name not in allowed):
         raise PolicyViolation("This tool is not available to this agent role")
     if name == "draft_email" and not ctx.request.email_enabled:
         raise PolicyViolation("Email actions were not authorized for this workflow")
@@ -447,7 +465,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
             )
             return {"materials": [entry.model_dump(mode="json")], "facts": result}
         return await native_read(ctx, args)
-    if isinstance(args, DraftEmail):
+    if isinstance(args, (DraftEmail, DraftSlackMessage, DraftGitHubComment)):
         return await agent_actions.draft(ctx, args)
     if isinstance(args, ListWorkItems):
         return await work_board.list_for_agent(ctx, args)

@@ -8,9 +8,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useResource } from "@/lib/use-resource";
 import { timeAgo } from "@/lib/utils";
+import { executeWorkflowAction, type WorkflowAction } from "@/lib/agent";
 import {
-  WORK_COLUMNS, closedWorkItems, createWorkItem, moveWorkItem, researchWorkItem, runTriage, workItem, workItems,
-  type WorkItem, type WorkItemDetail, type WorkKind, type WorkStatus,
+  WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, researchWorkItem, runTriage, workActivity,
+  workItem, workItems, type WorkItem, type WorkItemDetail, type WorkKind, type WorkStatus,
 } from "@/lib/work";
 
 const PRIORITY = ["", "Urgent", "High", "Normal", "Low"];
@@ -24,6 +25,31 @@ const ACTIONS: Record<WorkStatus, { label: string; to?: WorkStatus; research?: b
   rejected: [],
 };
 
+const DRAFTABLE: WorkStatus[] = ["ready", "in_review", "done", "blocked"];
+const ACTIVITY: Record<string, string> = {
+  new_email: "New email", new_message: "New Slack message", issue_opened: "Issue opened", issue_updated: "Issue updated",
+  pr_opened: "Pull request opened", pr_updated: "Pull request updated", comment: "New comment", review: "New review",
+};
+
+function draftTarget(action: WorkflowAction): string {
+  const payload = action.payload;
+  if (action.kind === "slack_message") {
+    const thread = payload.thread_ts ? " (thread reply)" : "";
+    return "Slack #" + (payload.channel ?? "channel") + thread;
+  }
+  if (action.kind === "github_comment") {
+    const title = payload.issue_title ? ": " + payload.issue_title : "";
+    return "GitHub " + (payload.repository ?? "") + " #" + String(payload.issue_number ?? "") + title;
+  }
+  const subject = payload.subject ? ": " + payload.subject : "";
+  return "Email to " + (payload.recipient ?? "recipient") + subject;
+}
+
+function draftTone(status: WorkflowAction["status"]): "success" | "muted" | "warning" {
+  if (status === "sent") return "success";
+  return status === "draft" ? "muted" : "warning";
+}
+
 function researchSummary(item: WorkItemDetail): string | null {
   const latest = [...item.events].reverse().find((entry) => entry.event === "research");
   return latest && typeof latest.details.answer === "string" ? latest.details.answer : null;
@@ -32,6 +58,8 @@ function researchSummary(item: WorkItemDetail): string | null {
 export default function BoardPage() {
   const open = useResource(workItems);
   const closed = useResource(closedWorkItems);
+  const activity = useResource(workActivity);
+  const [note, setNote] = useState("");
   const [selected, setSelected] = useState<WorkItemDetail | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -40,7 +68,7 @@ export default function BoardPage() {
   const [title, setTitle] = useState("");
   const [kind, setKind] = useState<WorkKind>("followup");
 
-  const refresh = useCallback(() => { open.reload(); closed.reload(); }, [open, closed]);
+  const refresh = useCallback(() => { open.reload(); closed.reload(); activity.reload(); }, [open, closed, activity]);
   const act = useCallback(async (key: string, task: () => Promise<WorkItemDetail | null>, done?: string) => {
     setBusy(key); setError(null); setNotice(null);
     try {
@@ -78,7 +106,8 @@ export default function BoardPage() {
         <PageHeading eyebrow="AGENT WORK BOARD" title="Your team's work, waiting on your call."
           action={<Button size="sm" onClick={refresh} loading={open.loading}>Refresh</Button>}>
           A manager agent turns recent activity in your connected apps into proposed items. Accept the ones that matter,
-          then let a researcher agent gather the evidence. Agents never send, merge or change anything outside this board.
+          let a researcher agent gather the evidence, and a communicator agent draft the replies. Nothing is sent until
+          you approve the exact draft.
         </PageHeading>
 
         <section aria-label="Board controls" className="flex flex-wrap items-end gap-3">
@@ -116,6 +145,14 @@ export default function BoardPage() {
             <Button size="sm" type="submit" loading={busy === "create"}>Add</Button>
           </form>
         </section>
+
+        {(activity.data?.length ?? 0) > 0 && (
+          <details className="text-sm"><summary className="text-muted">New activity for the next triage ({activity.data?.length})</summary>
+            <ul className="mt-2 space-y-1 text-xs text-muted">{activity.data?.map((entry) => (
+              <li key={entry.id}>{ACTIVITY[entry.kind] ?? entry.kind} · {entry.title} · {timeAgo(entry.occurred_at)}</li>
+            ))}</ul>
+          </details>
+        )}
 
         {error && <p role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{error}</p>}
         {notice && <p role="status" className="text-sm text-muted">{notice}</p>}
@@ -157,6 +194,40 @@ export default function BoardPage() {
                 <p className="whitespace-pre-wrap text-sm">{researchSummary(selected)}</p></div>
             )}
             {selected.runs[0]?.error && <p className="text-sm text-danger">Last agent run: {selected.runs[0].error}</p>}
+            {selected.actions.length > 0 && (
+              <div><h3 className="text-xs font-semibold uppercase text-muted">Drafts waiting for you</h3>
+                <ul className="mt-1 space-y-2">{selected.actions.map((action) => (
+                  <li key={action.id} className="rounded-md border border-border p-3 text-sm">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="flex-1 font-medium">{draftTarget(action)}</span>
+                      <Badge tone={draftTone(action.status)}>{action.status}</Badge>
+                    </span>
+                    <p className="mt-2 whitespace-pre-wrap">{action.payload.body ?? action.payload.text}</p>
+                    {action.error && <p className="mt-1 text-xs text-danger">{action.error}</p>}
+                    {action.status === "draft" && (
+                      <Button size="sm" className="mt-2" loading={busy === "send:" + action.id}
+                        onClick={() => void act("send:" + action.id, async () => {
+                          await executeWorkflowAction(action);
+                          return workItem(selected.id);
+                        }, "Sent. Check the result on the draft.")}>Approve and send</Button>
+                    )}
+                  </li>
+                ))}</ul>
+              </div>
+            )}
+            {DRAFTABLE.includes(selected.status) && (
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex min-w-56 flex-1 flex-col gap-1 text-xs text-muted">What should the reply say? (optional)
+                  <input value={note} onChange={(event) => setNote(event.target.value)} maxLength={500}
+                    className="rounded-md border border-border bg-panel px-3 py-2 text-sm text-foreground" placeholder="For example: tell Sara the fix ships Friday" />
+                </label>
+                <Button size="sm" loading={busy === "draft"} onClick={() => void act("draft", async () => {
+                  const result = await draftReplies(selected.id, note.trim() || null);
+                  setNote("");
+                  return result;
+                }, "The communicator agent is drafting. Drafts appear here for you to review and send.")}>Draft replies</Button>
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {ACTIONS[selected.status].map((action) => (
                 <Button key={action.label} size="sm" variant={action.to === "rejected" ? "ghost" : undefined}

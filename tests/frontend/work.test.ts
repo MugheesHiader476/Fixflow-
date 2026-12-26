@@ -16,7 +16,19 @@ const detail = {
   runs: [{ id, role: "researcher", status: "completed", error: null, created_at: item.created_at }],
 };
 
+const draft = {
+  id, account_id: id, kind: "slack_message", status: "draft", provider_message_id: null, error: null,
+  payload: { channel_id: "C123", channel: "project", thread_ts: null, text: "Update", evidence_ids: [] },
+  payload_hash: "a".repeat(64),
+};
+
 describe("work board contracts", () => {
+  it("accepts drafts and new activity, and rejects unknown draft kinds", () => {
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, actions: [draft] })).toBe(true);
+    expect(validResponse(`/api/work-items/${id}/draft`, { ...detail, actions: [{ ...draft, kind: "sms" }] }, "POST")).toBe(false);
+    expect(validResponse("/api/work-items/events", [{ id, provider: "gmail", kind: "new_email", title: "Atlas", occurred_at: item.created_at }])).toBe(true);
+    expect(validResponse("/api/work-items/events", [{ id, provider: "gmail" }])).toBe(false);
+  });
   it("accepts board lists and item details", () => {
     expect(validResponse("/api/work-items", [item])).toBe(true);
     expect(validResponse("/api/work-items/closed", [])).toBe(true);
@@ -42,14 +54,14 @@ describe("work board gateway routes", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
   it("allows only the board routes the page uses", async () => {
-    for (const path of ["api/work-items", "api/work-items/closed", `api/work-items/${id}`]) {
+    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", `api/work-items/${id}`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`), path)).status).toBe(200);
     }
-    for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`]) {
+    for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(200);
     }
     vi.mocked(fetch).mockClear();
-    for (const path of [`api/work-items/${id}/execute`, "api/work-items/closed"]) {
+    for (const path of [`api/work-items/${id}/execute`, "api/work-items/closed", "api/work-items/events"]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(404);
     }
     expect(fetch).not.toHaveBeenCalled();

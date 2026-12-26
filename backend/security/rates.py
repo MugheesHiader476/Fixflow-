@@ -31,5 +31,10 @@ async def api_request(owner: str, path: str, method: str) -> None:
         await reserve("security:sensitive:" + owner, 60, config.sensitive_requests_per_minute)
 
 
+async def outbound_dispatch(owner: str) -> None:
+    """Slack messages and GitHub comments share the hourly outbound budget with email."""
+    await reserve("security:email-dispatch:" + owner, 3600, get_settings().security.email_dispatches_per_hour)
+
+
 async def email_dispatch(owner: str) -> None:
     await reserve("security:email-dispatch:" + owner, 3600, get_settings().security.email_dispatches_per_hour)

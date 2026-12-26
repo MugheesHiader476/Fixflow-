@@ -30,12 +30,26 @@ function run(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.role) && RUN_STATUSES.includes(String(value.status))
     && optionalText(value.error) && text(value.created_at);
 }
+const ACTION_KINDS = ["email", "slack_message", "github_comment"];
+const ACTION_STATUSES = ["draft", "dispatching", "sent", "blocked", "unknown"];
+function action(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.account_id) && ACTION_KINDS.includes(String(value.kind))
+    && ACTION_STATUSES.includes(String(value.status)) && record(value.payload)
+    && text(value.payload_hash) && /^[a-f0-9]{64}$/.test(value.payload_hash)
+    && optionalText(value.provider_message_id) && optionalText(value.error);
+}
+function activity(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.provider) && text(value.kind) && text(value.title)
+    && text(value.occurred_at);
+}
 function detail(value: unknown): boolean {
   return item(value) && Array.isArray(value.events) && value.events.every(event)
-    && Array.isArray(value.runs) && value.runs.every(run);
+    && Array.isArray(value.runs) && value.runs.every(run)
+    && (value.actions === undefined || (Array.isArray(value.actions) && value.actions.every(action)));
 }
 
 export function validWorkResponse(path: string, value: unknown): boolean {
+  if (path === "/api/work-items/events") return Array.isArray(value) && value.length <= 50 && value.every(activity);
   if (path === "/api/work-items" || path === "/api/work-items/closed") {
     // GET lists items; POST creates one and returns its detail.
     return Array.isArray(value) ? value.length <= 200 && value.every(item) : detail(value);

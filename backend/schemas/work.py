@@ -10,16 +10,17 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
+from backend.schemas.agent import ActionView
 from backend.schemas.pipeline import Contract
 from backend.security.policy import validate_text
 
 WorkKind = Literal["bug", "feature", "question", "followup"]
 WorkStatus = Literal["proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected"]
-AgentRole = Literal["assistant", "pm", "researcher"]
+AgentRole = Literal["assistant", "pm", "researcher", "communicator"]
 WORK_KINDS: tuple[str, ...] = ("bug", "feature", "question", "followup")
 WORK_STATUSES: tuple[str, ...] = ("proposed", "ready", "in_progress", "in_review", "blocked", "done", "rejected")
 CLOSED_STATUSES: tuple[str, ...] = ("done", "rejected")
-AGENT_ROLES: tuple[str, ...] = ("assistant", "pm", "researcher")
+AGENT_ROLES: tuple[str, ...] = ("assistant", "pm", "researcher", "communicator")
 
 
 class WorkBoardConfig(Contract):
@@ -30,6 +31,10 @@ class WorkBoardConfig(Contract):
     proposals_per_run: int = Field(default=5, ge=1, le=20)
     proposals_per_day: int = Field(default=20, ge=1, le=200)
     research_runs_per_item: int = Field(default=3, ge=1, le=20)
+    draft_runs_per_item: int = Field(default=3, ge=1, le=20)
+    # Start triage automatically when synced apps bring new activity (new mail, messages, issues, pull requests).
+    event_triage_enabled: bool = False
+    event_triage_delay_seconds: int = Field(default=300, ge=30, le=86400)
 
 
 def _criteria(values: list[str]) -> list[str]:
@@ -119,6 +124,23 @@ class TriageRequest(Contract):
         return validate_text(value, maximum=300) if value and value.strip() else None
 
 
+class DraftRequest(Contract):
+    note: str | None = Field(default=None, max_length=500, description="What the reply should say or who it is for")
+
+    @field_validator("note")
+    @classmethod
+    def valid_note(cls, value: str | None) -> str | None:
+        return validate_text(value, maximum=500) if value and value.strip() else None
+
+
+class WorkEventView(Contract):
+    id: UUID
+    provider: str
+    kind: str
+    title: str
+    occurred_at: datetime
+
+
 class SourceRef(Contract):
     evidence_id: str
     title: str
@@ -126,7 +148,7 @@ class SourceRef(Contract):
     account_id: str | None = None
 
 
-class WorkEventView(Contract):
+class WorkLogView(Contract):
     id: UUID
     actor: str
     event: str
@@ -158,5 +180,6 @@ class WorkItemView(Contract):
 
 
 class WorkItemDetail(WorkItemView):
-    events: list[WorkEventView]
+    events: list[WorkLogView]
     runs: list[WorkRunView]
+    actions: list[ActionView] = Field(default_factory=list)

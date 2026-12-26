@@ -171,6 +171,50 @@ class GitHubConnector(OAuthConnector):
         )
         return string(result["token"])
 
+    async def write_token(self, repo: dict[str, object]) -> str:
+        """Short-lived token that can comment on issues and pull requests of one repository, minted per action."""
+        if not self.config.github_write_enabled:
+            raise ConnectorError("missing_scope", "Enable GitHub comments on the server first")
+        installation = await self.get("/repos/" + string(repo["full_name"]) + "/installation", token=self.app_jwt())
+        if str(installation.get("app_id")) != self.config.github_app_id:
+            raise ConnectorError("inaccessible", "Repository is not installed for this GitHub App")
+        try:
+            result = record(
+                await self.http.request(
+                    "POST",
+                    f"{self.api_root}/app/installations/{number(installation['id'])}/access_tokens",
+                    token=self.app_jwt(),
+                    payload={
+                        "repository_ids": [number(repo["id"])],
+                        "permissions": {"metadata": "read", "issues": "write", "pull_requests": "write"},
+                    },
+                    headers=self.api_headers(),
+                )
+            )
+        except ConnectorError as error:
+            if error.code in {"inaccessible", "provider_error"}:
+                raise ConnectorError(
+                    "missing_scope", "Give the GitHub App Issues and Pull requests write permission, then retry"
+                ) from error
+            raise
+        return string(result["token"])
+
+    async def comment(self, full_name: str, issue_number: int, body: str, token: str) -> str:
+        result = record(
+            await self.http.request(
+                "POST",
+                f"{self.api_root}/repos/{full_name}/issues/{issue_number}/comments",
+                token=token,
+                payload={"body": body},
+                headers=self.api_headers(),
+                retry=False,
+            )
+        )
+        identifier = str(result.get("id", ""))
+        if not identifier.isdigit():
+            raise ValueError("Invalid GitHub comment identity")
+        return identifier
+
     async def code_inventory(
         self, name: str, head: str, state: dict[str, object]
     ) -> tuple[list[dict[str, object]], dict[str, object], bool]:

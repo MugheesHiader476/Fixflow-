@@ -110,8 +110,14 @@ async def reusable_file(db: AsyncSession, account: ConnectorAccount, resource: R
 
 
 async def register(
-    db: AsyncSession, account: ConnectorAccount, envelope: RawSourceEnvelope, assets: list[Path] | None = None
+    db: AsyncSession,
+    account: ConnectorAccount,
+    envelope: RawSourceEnvelope,
+    assets: list[Path] | None = None,
+    *,
+    events: bool = False,
 ) -> bool:
+    """Register one fetched source. With `events`, new or changed activity is also kept for board triage."""
     if (
         envelope.connector_account_id != account.id
         or envelope.permissions.application_owner != account.owner_id
@@ -128,6 +134,7 @@ async def register(
         )
     )
     source = await db.get(KnowledgeSource, envelope.source_id)
+    is_new = source is None
     if source and source.path and assets is not None:
         assets.append(Path(source.path))
     context = envelope.context()
@@ -202,6 +209,10 @@ async def register(
         envelope.metadata,
     )
     resource.last_seen_at, resource.removed_at = datetime.now(UTC), None
+    if events and changed:
+        from backend.services.work_events import record  # noqa: PLC0415
+
+        await record(db, account, envelope, is_new)
     return changed
 
 
