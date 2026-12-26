@@ -1,0 +1,13 @@
+{
+  "about": "Advisories the dependency audit may skip. Each entry is reviewed, pinned to one locked version and expires. An expired entry, or a lock that no longer pins that version, makes the audit gate fail again.",
+  "exceptions": [
+    {
+      "id": "CVE-2026-137940",
+      "alias": "GHSA-rr9w-vmjp-9cg9",
+      "package": "pillow",
+      "version": "13.0.0",
+      "reason": "Crash in ImageMath integer divide/modulo with INT32_MIN / -1. No fixed release exists yet (13.0.0 is the newest). FixFlow and pdfplumber, the only package that pulls in Pillow, never call ImageMath.",
+      "review_by": "2027-01-31"
+    }
+  ]
+}

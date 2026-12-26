@@ -45,6 +45,12 @@ class WorkBoardConfig(Contract):
     # Start triage automatically when synced apps bring new activity (new mail, messages, issues, pull requests).
     event_triage_enabled: bool = False
     event_triage_delay_seconds: int = Field(default=300, ge=30, le=86400)
+    # Chat tokens (input + output) one work item may spend across all its agent runs; then it is blocked with a
+    # reason. 0 turns the cap off.
+    item_token_budget: int = Field(default=300_000, ge=0, le=50_000_000)
+    # Chat tokens all board agents of one owner may spend in 24 hours; then board runs pause (they wait, they do
+    # not fail) until the window has room. The owner's own chat is not counted or paused. 0 turns the cap off.
+    owner_daily_tokens: int = Field(default=0, ge=0, le=500_000_000)
 
 
 def _criteria(values: list[str]) -> list[str]:
@@ -194,3 +200,27 @@ class WorkItemDetail(WorkItemView):
     runs: list[WorkRunView]
     actions: list[ActionView] = Field(default_factory=list)
     change: CodeChangeView | None = None
+
+
+class AgentStepView(Contract):
+    """One step of an agent run on the board's trace: names and outcomes only, no prompts or tool content."""
+
+    id: UUID
+    run_id: UUID
+    role: AgentRole
+    kind: Literal["model", "tool"]
+    name: str
+    outcome: str
+    latency_ms: int
+    input_tokens: int | None
+    output_tokens: int | None
+    created_at: datetime
+
+
+class WorkTraceView(Contract):
+    work_item_id: UUID
+    steps: list[AgentStepView]
+    total_tokens: int
+    total_latency_ms: int
+    token_budget: int | None
+    truncated: bool

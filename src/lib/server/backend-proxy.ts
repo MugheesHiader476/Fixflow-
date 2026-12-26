@@ -2,11 +2,12 @@ import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { applicationOrigin, isCrossOriginWrite } from "./application-origin";
 import { requestTimeoutMs } from "../request-timeout";
+import { declaresOversizedBody } from "./request-limits";
 
 const UUID = "[0-9a-fA-F-]{36}";
 const PROVIDER = "(gmail|github|google_drive|slack)";
 const RESOURCE = "[A-Za-z0-9_.-]{1,100}";
-const GET_PATH = new RegExp(`^(health|api/(readiness|sessions|sources|saved|connectors)|api/chat/messages(/${UUID}(/thread)?)?|api/sessions/${UUID}(/messages)?|api/sources/${UUID}(/status)?|api/connectors/${UUID}/(resources|status)|api/evidence/sources/${UUID}/embedding-status|api/agent/(runs(/${UUID})?|files/${UUID}/download)|api/work-items(/(closed|events|repos|${UUID}))?|api/connectors/${PROVIDER}/callback)$`);
+const GET_PATH = new RegExp(`^(health|api/(readiness|sessions|sources|saved|connectors)|api/chat/messages(/${UUID}(/thread)?)?|api/sessions/${UUID}(/messages)?|api/sources/${UUID}(/status)?|api/connectors/${UUID}/(resources|status)|api/evidence/sources/${UUID}/embedding-status|api/agent/(runs(/${UUID})?|files/${UUID}/download)|api/work-items(/(closed|events|repos|${UUID}(/trace)?))?|api/connectors/${PROVIDER}/callback)$`);
 const POST_PATH = new RegExp(`^api/(chat/messages(/${UUID}/cancel)?|agent/(runs|runs/${UUID}/cancel|actions/${UUID}/execute)|work-items(/triage|/repos/${UUID}/${RESOURCE}|/${UUID}/(transition|research|draft|build|pull-request|checks))?|ask|debug|chat|saved|documents|sources/${UUID}/(retry-embedding|availability)|evidence/(search|answer|sources/${UUID}/(index|remove-index|embed))|connectors/${PROVIDER}/connect|connectors/${UUID}/(configure|sync|disconnect|health|query))$`);
 
 function connectorQuery(request: Request, path: string): string | null {
@@ -52,8 +53,7 @@ export async function proxyBackend(request: Request, path: string) {
     const headers = new Headers({ Authorization: `Bearer ${token}`, "X-FixFlow-User-Id": userId });
     const contentType = request.headers.get("Content-Type");
     if (contentType) headers.set("Content-Type", contentType);
-    const length = request.headers.get("Content-Length");
-    if (length && Number(length) > 52 * 1024 * 1024) return NextResponse.json({ error: "Request exceeds upload limit" }, { status: 413 });
+    if (declaresOversizedBody(request)) return NextResponse.json({ error: "Request exceeds upload limit" }, { status: 413 });
     const upstream = await fetch(`${apiUrl.replace(/\/$/, "")}/${target}${query}`, {
       method: request.method,
       headers,

@@ -12,6 +12,7 @@ import socket
 import subprocess  # nosec B404
 import sys
 import time
+from datetime import date
 from pathlib import Path
 from typing import TypedDict
 
@@ -27,6 +28,26 @@ class Result(TypedDict):
     seconds: float
     command: list[str]
     log: str
+
+
+def audit_ignores(today: date, exceptions: Path | None = None, lock: Path | None = None) -> list[str]:
+    """pip-audit arguments for reviewed advisories that are still in date and still match the locked version."""
+    exceptions = exceptions or ROOT / "scripts/audit_exceptions.json"
+    pins = {}
+    for line in (lock or ROOT / "requirements-dev.lock.txt").read_text().splitlines():
+        name, separator, pinned = line.partition("==")
+        if separator and not line.startswith((" ", "#")):
+            pins[name.strip().lower()] = pinned.split()[0].rstrip("\\").strip()
+    arguments: list[str] = []
+    for entry in json.loads(exceptions.read_text())["exceptions"]:
+        if date.fromisoformat(entry["review_by"]) < today:
+            print(f"Audit exception {entry['id']} expired on {entry['review_by']}; review it", flush=True)
+            continue
+        if pins.get(entry["package"].lower()) != entry["version"]:
+            print(f"Audit exception {entry['id']} no longer matches the locked {entry['package']}", flush=True)
+            continue
+        arguments += ["--ignore-vuln", entry["id"]]
+    return arguments
 
 
 def run_gate(
@@ -196,7 +217,18 @@ def main() -> None:
         ),
         ("backend-coverage", [python, "-m", "pytest", f"--junitxml={output / 'backend-junit.xml'}"]),
         ("migration-schema-check", [python, "-m", "alembic", "check"]),
-        ("python-dependency-audit", [python, "-m", "pip_audit", "-r", "requirements-dev.lock.txt", "--format=json"]),
+        (
+            "python-dependency-audit",
+            [
+                python,
+                "-m",
+                "pip_audit",
+                "-r",
+                "requirements-dev.lock.txt",
+                "--format=json",
+                *audit_ignores(date.today()),
+            ],
+        ),
         ("npm-production-audit", ["npm", "audit", "--omit=dev", "--json"]),
         ("production-build", ["npm", "run", "build"]),
         (

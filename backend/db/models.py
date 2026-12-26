@@ -595,3 +595,28 @@ class ChangeCheck(Owned, Timestamped, Base):
     summary: Mapped[str] = mapped_column(Text)
     findings: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list, server_default="[]")
     files_hash: Mapped[str] = mapped_column(String(64))
+
+
+class AgentStep(Owned, Base):
+    """One model call or tool call of an agent run: what ran, how it ended, how long it took and what it cost.
+
+    Rows hold names and outcomes only, never prompts, tool arguments or results, so a trace can be shown and
+    exported without carrying workspace content."""
+
+    __tablename__ = "agent_steps"
+    __table_args__ = (
+        CheckConstraint("kind IN ('model','tool')", name="ck_agent_step_kind"),
+        Index("ix_agent_steps_item", "owner_id", "work_item_id", "created_at"),
+        Index("ix_agent_steps_owner_day", "owner_id", "created_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True)
+    work_item_id: Mapped[UUID | None] = mapped_column(ForeignKey("work_items.id", ondelete="SET NULL"))
+    role: Mapped[str] = mapped_column(String(20))
+    kind: Mapped[str] = mapped_column(String(10))
+    name: Mapped[str] = mapped_column(String(80))
+    outcome: Mapped[str] = mapped_column(String(40))
+    latency_ms: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)

@@ -85,3 +85,34 @@ describe("account-first routing", () => {
     expect(response?.status).toBe(401);
   });
 });
+
+describe("upload size boundary", () => {
+  it("refuses a declared oversized API body before Next.js truncates it", async () => {
+    if (!clerk.handler) throw new Error("Missing middleware");
+    const auth = vi.fn().mockResolvedValue({ userId: "user-1" });
+    const request = new NextRequest("http://127.0.0.1:3000/api/backend/api/documents", {
+      method: "POST", headers: { "Content-Length": String(53 * 1024 * 1024) },
+    });
+    const response = await clerk.handler(auth, request);
+    expect(response?.status).toBe(413);
+    expect(auth).not.toHaveBeenCalled();
+  });
+
+  it("refuses a gateway write with no declared length, which Next.js could cut silently", async () => {
+    if (!clerk.handler) throw new Error("Missing middleware");
+    const auth = vi.fn().mockResolvedValue({ userId: "user-1" });
+    const request = new NextRequest("http://127.0.0.1:3000/api/backend/api/documents", { method: "POST" });
+    expect((await clerk.handler(auth, request))?.status).toBe(411);
+    const event = new NextRequest("http://127.0.0.1:3000/api/connectors/events/github", { method: "POST" });
+    expect(await clerk.handler(auth, event)).toBeUndefined();
+  });
+
+  it("lets a body at the limit through to the gateway", async () => {
+    if (!clerk.handler) throw new Error("Missing middleware");
+    const auth = vi.fn().mockResolvedValue({ userId: "user-1" });
+    const request = new NextRequest("http://127.0.0.1:3000/api/backend/api/documents", {
+      method: "POST", headers: { "Content-Length": String(52 * 1024 * 1024) },
+    });
+    expect(await clerk.handler(auth, request)).toBeUndefined();
+  });
+});

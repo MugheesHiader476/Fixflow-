@@ -74,7 +74,22 @@ function detail(value: unknown): boolean {
     && (value.change === undefined || value.change === null || change(value.change));
 }
 
+function count(value: unknown): boolean { return typeof value === "number" && Number.isInteger(value) && value >= 0; }
+function optionalCount(value: unknown): boolean { return value === null || count(value); }
+function step(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.run_id) && text(value.role)
+    && ["model", "tool"].includes(String(value.kind)) && text(value.name) && text(value.outcome)
+    && count(value.latency_ms) && optionalCount(value.input_tokens) && optionalCount(value.output_tokens)
+    && text(value.created_at);
+}
+function trace(value: unknown): boolean {
+  return record(value) && text(value.work_item_id) && Array.isArray(value.steps) && value.steps.length <= 500
+    && value.steps.every(step) && count(value.total_tokens) && count(value.total_latency_ms)
+    && optionalCount(value.token_budget) && typeof value.truncated === "boolean";
+}
+
 export function validWorkResponse(path: string, value: unknown): boolean {
+  if (/^\/api\/work-items\/[^/]+\/trace$/.test(path)) return trace(value);
   if (path === "/api/work-items/events") return Array.isArray(value) && value.length <= 50 && value.every(activity);
   if (path === "/api/work-items/repos") return Array.isArray(value) && value.length <= 200 && value.every(repo);
   if (path.startsWith("/api/work-items/repos/")) return repo(value);
