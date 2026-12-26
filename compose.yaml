@@ -179,6 +179,8 @@ services:
     environment: *backend-environment
     volumes:
       - fixflow_uploads:/app/data
+    # default: database, Ollama, frontend. sandbox: only the runner's internal claim/result API.
+    networks: [default, sandbox]
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -287,6 +289,12 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     restart: unless-stopped
+    # Repository code and agent patches run here. This network holds only the backend, so they cannot reach
+    # PostgreSQL, Ollama or the frontend. It keeps internet access for git clone and package installs.
+    networks: [sandbox]
+
+networks:
+  sandbox:
 
 volumes:
   fixflow_postgres:

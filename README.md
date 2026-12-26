@@ -133,8 +133,10 @@ GitHub App Issues and Pull requests write permission.
 Builds need the sandbox runner, a separate container that holds no FixFlow secrets: set `SANDBOX__RUNNER_TOKEN` to 32
 or more random characters, run `docker compose --profile sandbox up -d`, and set each repository's setup and test
 commands under **Sandbox test commands** on `/board`. Opening pull requests also needs
-`CONNECTORS__GITHUB_WRITE_ENABLED=true` and **Contents: write** on the GitHub App. Test commands can reach the
-internet, so only build repositories whose code you trust. Golden safety scenarios for every agent role
+`CONNECTORS__GITHUB_WRITE_ENABLED=true` and **Contents: write** on the GitHub App. The runner sits on its own
+`sandbox` network with only the backend, so repository code cannot reach PostgreSQL, Ollama or the frontend. Test
+commands can still reach the internet (for `git clone` and package installs), so only build repositories whose code
+you trust. Golden safety scenarios for every agent role
 (`backend/tests/agent_team_scenarios.py`) run with the backend tests on every change.
 
 New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
