@@ -30,7 +30,7 @@ function run(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.role) && RUN_STATUSES.includes(String(value.status))
     && optionalText(value.error) && text(value.created_at);
 }
-const ACTION_KINDS = ["email", "slack_message", "github_comment", "github_pull_request"];
+const ACTION_KINDS = ["email", "slack_message", "github_comment", "github_pull_request", "github_release", "drive_document"];
 const ACTION_STATUSES = ["draft", "dispatching", "sent", "blocked", "unknown"];
 function action(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.account_id) && ACTION_KINDS.includes(String(value.kind))

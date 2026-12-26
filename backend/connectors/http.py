@@ -87,6 +87,7 @@ class ProviderHttp:
         params: dict[str, str | int] | None = None,
         data: dict[str, str] | None = None,
         payload: dict[str, object] | None = None,
+        content: bytes | None = None,
         headers: dict[str, str] | None = None,
         basic: tuple[str, str] | None = None,
         raw: bool = False,
@@ -121,7 +122,14 @@ class ProviderHttp:
                         timeout=self.config.request_timeout_seconds, follow_redirects=False, transport=self.transport
                     ) as client,
                     client.stream(
-                        method, url, headers=request_headers, params=params, data=data, json=payload, auth=basic
+                        method,
+                        url,
+                        headers=request_headers,
+                        params=params,
+                        data=data,
+                        json=payload,
+                        content=content,
+                        auth=basic,
                     ) as response,
                 ):
                     if oauth_operation is not None:

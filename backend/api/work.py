@@ -13,6 +13,7 @@ from backend.schemas.agent import ActionView, RunView
 from backend.schemas.sandbox import BuildRequest, RepoSettings, SandboxRepoView
 from backend.schemas.work import (
     DraftRequest,
+    ReleaseRequest,
     TriageRequest,
     WorkEventView,
     WorkItemCreate,
@@ -78,6 +79,17 @@ async def repos(db: Database) -> list[SandboxRepoView]:
 @router.post("/repos/{account_id}/{resource_id}", response_model=SandboxRepoView)
 async def save_repo(account_id: UUID, resource_id: str, payload: RepoSettings, db: Database) -> SandboxRepoView:
     return await sandbox.save_repo(db, account_id, resource_id, payload)
+
+
+@router.get("/releases", response_model=list[RunView])
+async def releases(db: Database) -> list[RunView]:
+    """The owner's latest release-notes runs with their drafts."""
+    return [await agent.view(db, run) for run in await work_agents.recent_releases(db)]
+
+
+@router.post("/releases", response_model=RunView, status_code=202)
+async def release(payload: ReleaseRequest, db: Database) -> RunView:
+    return await agent.view(db, await work_agents.start_release(db, payload))
 
 
 @router.post("/triage", response_model=RunView, status_code=202)

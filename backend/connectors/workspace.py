@@ -19,8 +19,10 @@ from backend.connectors.github import GitHubConnector
 from backend.connectors.gmail import GmailConnector
 from backend.connectors.slack import SlackConnector
 from backend.schemas.agent import (
+    DraftDriveDocument,
     DraftEmail,
     DraftGitHubComment,
+    DraftGitHubRelease,
     DraftSlackMessage,
     PrepareFile,
     ReadProvider,
@@ -539,6 +541,79 @@ class NativeWorkspace:
         except (KeyError, TypeError, ValueError) as error:
             raise ConnectorError(
                 "delivery_unknown", "Slack delivery receipt was invalid; no automatic resend"
+            ) from error
+
+    async def release_payload(self, draft: DraftGitHubRelease) -> dict[str, object]:
+        connector = self.connector
+        if not isinstance(connector, GitHubConnector):
+            raise ConnectorError("unsupported", "Choose a GitHub connection for release notes")
+        repo, full_name, token = await self.github_repository(draft.resource_id)
+        try:
+            await connector.get(f"/repos/{full_name}/releases/tags/{quote(draft.tag_name, safe='')}", token=token)
+        except ConnectorError as error:
+            if error.code != "not_found":
+                raise
+        else:
+            raise ConnectorError("invalid_query", "A release with this tag already exists; choose a new tag")
+        return {
+            "resource_id": draft.resource_id,
+            "repository": full_name,
+            "tag_name": draft.tag_name,
+            "target": string(repo.get("default_branch") or "main"),
+            "name": draft.name,
+            "body": draft.body,
+            "evidence_ids": draft.evidence_ids,
+        }
+
+    async def create_release(self, payload: dict[str, object], *, before_send: Callable[[], Awaitable[None]]) -> str:
+        connector = self.connector
+        if not isinstance(connector, GitHubConnector):
+            raise ConnectorError("unsupported", "Use a connected GitHub account")
+        repo, full_name, _ = await self.github_repository(string(payload["resource_id"]))
+        if full_name != payload.get("repository"):
+            raise ConnectorError("processing", "The repository changed; draft the release notes again")
+        token = await connector.write_token(repo, contents=True)
+        try:
+            return await connector.create_release(full_name, payload, token, before_send)
+        except ConnectorError as error:
+            if error.code in {"reauth_required", "inaccessible", "not_found", "rate_limited", "missing_scope"}:
+                raise
+            raise ConnectorError(
+                "delivery_unknown", "GitHub did not confirm the draft release; check the repository before retrying"
+            ) from error
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorError(
+                "delivery_unknown", "GitHub returned an invalid release receipt; check the repository"
+            ) from error
+
+    async def drive_payload(self, draft: DraftDriveDocument) -> dict[str, object]:
+        connector = self.connector
+        if not isinstance(connector, GoogleDriveConnector):
+            raise ConnectorError("unsupported", "Choose a Google Drive connection for documents")
+        return {"title": draft.title, "body": draft.body, "evidence_ids": draft.evidence_ids}
+
+    async def create_drive_document(
+        self, payload: dict[str, object], *, before_send: Callable[[], Awaitable[None]]
+    ) -> str:
+        connector = self.connector
+        if not isinstance(connector, GoogleDriveConnector) or connector.account is None:
+            raise ConnectorError("unsupported", "Use a connected Google Drive account")
+        if not connector.config.drive_write_enabled or connector.write_scope not in connector.account.scopes:
+            raise ConnectorError(
+                "missing_scope", "Enable Drive documents on the server and reconnect Google Drive to grant drive.file"
+            )
+        await before_send()
+        try:
+            return await connector.create_document(string(payload["title"]), string(payload["body"]))
+        except ConnectorError as error:
+            if error.code in {"reauth_required", "inaccessible", "not_found", "rate_limited", "missing_scope"}:
+                raise
+            raise ConnectorError(
+                "delivery_unknown", "Google Drive did not confirm the document; check My Drive before retrying"
+            ) from error
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorError(
+                "delivery_unknown", "Google Drive returned an invalid receipt; check My Drive before retrying"
             ) from error
 
     async def github_payload(self, draft: DraftGitHubComment) -> dict[str, object]:

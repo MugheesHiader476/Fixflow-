@@ -106,7 +106,7 @@ Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id
 
 ## Agent work board
 
-`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Seven agents run on
+`/board` is the start of FixFlow's agent team (design and roadmap: [docs/AGENT_TEAM.md](docs/AGENT_TEAM.md)). Eight agents run on
 the same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
 
 - **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
@@ -124,6 +124,9 @@ the same durable, permission-checked loop as workspace chat, each with its own p
 - **Reviewer and QA engineer:** after the tester passes, a reviewer agent reviews the change and a QA agent checks each
   acceptance criterion, running your repository's QA command (for example a Playwright suite) when you set one. They
   only report: their results show on the item and in the pull request description, and you decide.
+- **Release manager:** under **Release notes**, choose a repository and a new tag. A release agent drafts notes from
+  the merged work; **Approve and create the draft release** creates an unpublished draft release on GitHub for you to
+  publish. It can also draft a Google Doc of the notes.
 
 The manager and researcher cannot send email, prepare files or change anything outside the board. The communicator only
 drafts. Slack and GitHub drafts are off until you enable them: set `CONNECTORS__SLACK_WRITE_ENABLED=true`, add the
@@ -151,6 +154,15 @@ blocked with the reason) and `WORK_BOARD__OWNER_DAILY_TOKENS` (off by default; p
 `TRACING__OTLP_ENDPOINT=http://jaeger:4318` and open http://localhost:16686. A self-hosted Langfuse works too
 (`https://<host>/api/public/otel` with `TRACING__OTLP_HEADER=Authorization=Basic <key pair>`). One work item is one
 trace.
+
+Google Docs: the communicator and release agents can draft a Google Doc that is created in your My Drive when you
+approve it. Set `CONNECTORS__DRIVE_WRITE_ENABLED=true` and reconnect Google Drive; FixFlow then asks only for
+`drive.file`, which covers the files it creates and nothing else.
+
+Per-role models: `AGENT_MODELS__ROLE_MODELS='{"pm":"llama-3.1-8b-instant"}'` gives a role another model on the same
+provider. To keep a role's work on your own hardware, point `AGENT_MODELS__LOCAL_BASE_URL` at an OpenAI-compatible
+server (for example `http://ollama:11434/v1` or a GPU host on your network), set `AGENT_MODELS__LOCAL_MODEL`, and list
+the roles in `AGENT_MODELS__LOCAL_ROLES='["reviewer","qa"]'`.
 
 New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
 handed to the next triage. To triage automatically when they arrive, set `WORK_BOARD__EVENT_TRIAGE_ENABLED=true`.

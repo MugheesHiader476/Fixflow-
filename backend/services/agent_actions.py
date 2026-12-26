@@ -1,4 +1,5 @@
-"""Immutable outbox for email, Slack messages and GitHub comments. Ambiguous delivery is never retried automatically."""
+"""Immutable outbox for email, Slack, GitHub comments, releases and pull requests, and Google Docs. Ambiguous
+delivery is never retried automatically."""
 
 from uuid import UUID, uuid4
 
@@ -10,7 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.connectors.core import ConnectorError, string
 from backend.db.models import AgentAction, AgentRun, CodeChange, WorkItem
 from backend.db.session import get_session_factory
-from backend.schemas.agent import ActionView, DraftEmail, DraftGitHubComment, DraftSlackMessage
+from backend.schemas.agent import (
+    ActionView,
+    DraftDriveDocument,
+    DraftEmail,
+    DraftGitHubComment,
+    DraftGitHubRelease,
+    DraftSlackMessage,
+)
 from backend.schemas.pipeline import digest
 from backend.security.policy import POLICY_VERSION, PolicyViolation, outbound_email, validate_disclosure, validate_text
 from backend.security.rates import email_dispatch, outbound_dispatch
@@ -32,9 +40,32 @@ def view(action: AgentAction) -> ActionView:
     )
 
 
-KINDS: dict[type, str] = {DraftEmail: "email", DraftSlackMessage: "slack_message", DraftGitHubComment: "github_comment"}
-TEXT_FIELD = {"email": "body", "slack_message": "text", "github_comment": "body", "github_pull_request": "body"}
+KINDS: dict[type, str] = {
+    DraftEmail: "email",
+    DraftSlackMessage: "slack_message",
+    DraftGitHubComment: "github_comment",
+    DraftGitHubRelease: "github_release",
+    DraftDriveDocument: "drive_document",
+}
+TEXT_FIELD = {
+    "email": "body",
+    "slack_message": "text",
+    "github_comment": "body",
+    "github_pull_request": "body",
+    "github_release": "body",
+    "drive_document": "body",
+}
+TEXT_LIMIT = {"drive_document": 20000}
 CODE_ROLES = frozenset({"developer", "tester"})
+# Which roles may draft each non-email kind. Every draft still waits for the owner's approval.
+DRAFT_ROLES = {
+    "slack_message": frozenset({"communicator"}),
+    "github_comment": frozenset({"communicator"}),
+    "github_release": frozenset({"release"}),
+    "drive_document": frozenset({"communicator", "release"}),
+}
+PLACE = {"email": "Gmail", "slack_message": "Slack", "drive_document": "Google Drive"}
+Draft = DraftEmail | DraftSlackMessage | DraftGitHubComment | DraftGitHubRelease | DraftDriveDocument
 
 
 def outbound_policy(kind: str, payload: dict[str, object]) -> None:
@@ -46,15 +77,15 @@ def outbound_policy(kind: str, payload: dict[str, object]) -> None:
     text = payload.get(TEXT_FIELD[kind])
     if not isinstance(text, str):
         raise PolicyViolation("Message content is invalid")
-    validate_text(text, maximum=8000)
+    validate_text(text, maximum=TEXT_LIMIT.get(kind, 8000))
 
 
-async def draft(ctx: Context, args: DraftEmail | DraftSlackMessage | DraftGitHubComment) -> dict[str, object]:
+async def draft(ctx: Context, args: Draft) -> dict[str, object]:
     kind = KINDS[type(args)]
     if kind == "email" and not ctx.request.email_enabled:
         raise PolicyViolation("Email actions were not authorized for this workflow")
-    if kind != "email" and ctx.role != "communicator":
-        raise PolicyViolation("Only the communicator agent drafts Slack messages and GitHub comments")
+    if kind != "email" and ctx.role not in DRAFT_ROLES[kind]:
+        raise PolicyViolation("This agent role cannot draft this kind of message")
     if kind == "email":
         outbound_email(args.model_dump(mode="json"), configured_secrets())
     else:
@@ -71,6 +102,10 @@ async def draft(ctx: Context, args: DraftEmail | DraftSlackMessage | DraftGitHub
         payload = await workspace.slack_payload(args)
     elif isinstance(args, DraftGitHubComment):
         payload = await workspace.github_payload(args)
+    elif isinstance(args, DraftGitHubRelease):
+        payload = await workspace.release_payload(args)
+    elif isinstance(args, DraftDriveDocument):
+        payload = await workspace.drive_payload(args)
     else:
         payload = await workspace.email_payload(args)
     fingerprint = digest(payload)
@@ -117,8 +152,12 @@ async def draft(ctx: Context, args: DraftEmail | DraftSlackMessage | DraftGitHub
             target: dict[str, object] = {"recipient": args.recipient, "subject": action.payload.get("subject")}
         elif isinstance(args, DraftSlackMessage):
             target = {"channel": action.payload.get("channel"), "thread_ts": args.thread_ts}
-        else:
+        elif isinstance(args, DraftGitHubComment):
             target = {"repository": action.payload.get("repository"), "issue_number": args.issue_number}
+        elif isinstance(args, DraftGitHubRelease):
+            target = {"repository": action.payload.get("repository"), "tag_name": args.tag_name}
+        else:
+            target = {"title": args.title, "where": "a new Google Doc in My Drive"}
         return {
             "action_id": str(action.id),
             "kind": kind,
@@ -160,10 +199,10 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
         if action.kind == "github_pull_request":
             if automatic or ctx.role not in CODE_ROLES:
                 raise HTTPException(403, "Pull requests need the owner's approval")
-        elif action.kind != "email" and (automatic or ctx.role != "communicator"):
-            raise HTTPException(403, "Slack messages and GitHub comments need the owner's approval")
+        elif action.kind != "email" and (automatic or ctx.role not in DRAFT_ROLES.get(action.kind, frozenset())):
+            raise HTTPException(403, "This draft needs the owner's approval")
         if action.status in {"dispatching", "unknown"}:
-            place = {"email": "Gmail", "slack_message": "Slack"}.get(action.kind, "GitHub")
+            place = PLACE.get(action.kind, "GitHub")
             action.status, action.error = (
                 "unknown",
                 f"Delivery is uncertain; check {place} before preparing any new message",
@@ -196,6 +235,10 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
             message_id = await workspace.post_slack(payload, before_send=before_send)
         elif kind == "github_comment":
             message_id = await workspace.comment_github(payload, before_send=before_send)
+        elif kind == "github_release":
+            message_id = await workspace.create_release(payload, before_send=before_send)
+        elif kind == "drive_document":
+            message_id = await workspace.create_drive_document(payload, before_send=before_send)
         else:
             message_id = await workspace.send_email(payload, identifier, before_send=before_send)
     except ConnectorError as error:

@@ -274,6 +274,34 @@ class GitHubConnector(OAuthConnector):
             raise ValueError("Invalid pull request identity")
         return identifier
 
+    async def create_release(
+        self, full_name: str, release: dict[str, object], token: str, before_push: Callable[[], Awaitable[None]]
+    ) -> str:
+        """Create an owner-approved release as a GitHub draft: nothing is published or tagged until the owner
+        publishes it on GitHub."""
+        await before_push()
+        result = record(
+            await self.http.request(
+                "POST",
+                f"{self.api_root}/repos/{full_name}/releases",
+                token=token,
+                payload={
+                    "tag_name": string(release["tag_name"]),
+                    "target_commitish": string(release["target"]),
+                    "name": string(release["name"]),
+                    "body": string(release["body"]),
+                    "draft": True,
+                    "prerelease": False,
+                },
+                headers=self.api_headers(),
+                retry=False,
+            )
+        )
+        identifier = str(result.get("id", ""))
+        if not identifier.isdigit():
+            raise ValueError("Invalid release identity")
+        return identifier
+
     async def code_inventory(
         self, name: str, head: str, state: dict[str, object]
     ) -> tuple[list[dict[str, object]], dict[str, object], bool]:

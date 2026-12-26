@@ -3,6 +3,7 @@
 import json
 from pathlib import PurePosixPath
 from urllib.parse import quote
+from uuid import uuid4
 
 from backend.connectors.base import OAuthConnector
 from backend.connectors.core import ConnectorError, cursor_record, number, record, records, string, strings
@@ -78,6 +79,33 @@ class GoogleDriveConnector(OAuthConnector):
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/drive.readonly",
     )
+    # Create and edit only the files FixFlow itself creates; existing files stay read-only.
+    write_scope = "https://www.googleapis.com/auth/drive.file"
+
+    @property
+    def authorization_scopes(self) -> tuple[str, ...]:
+        return self.scopes + ((self.write_scope,) if self.config.drive_write_enabled else ())
+
+    async def create_document(self, title: str, text: str) -> str:
+        """Create one owner-approved Google Doc in My Drive from plain text; never retried."""
+        boundary = "fixflow-" + uuid4().hex
+        metadata = json.dumps({"name": title, "mimeType": "application/vnd.google-apps.document"})
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+            f"--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{text}\r\n--{boundary}--\r\n"
+        ).encode()
+        result = record(
+            await self.http.request(
+                "POST",
+                "https://www.googleapis.com/upload/drive/v3/files",
+                token=await self.access_token(),
+                params={"uploadType": "multipart", "fields": "id"},
+                content=body,
+                headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                retry=False,
+            )
+        )
+        return drive_id(string(result["id"]))
 
     async def handle_callback(self, code: str, verifier: str) -> tuple[Credentials, str, str, dict[str, object]]:
         credentials = await self.exchange(code, verifier)

@@ -42,6 +42,7 @@ class WorkBoardConfig(Contract):
     proposals_per_day: int = Field(default=20, ge=1, le=200)
     research_runs_per_item: int = Field(default=3, ge=1, le=20)
     draft_runs_per_item: int = Field(default=3, ge=1, le=20)
+    release_runs_per_day: int = Field(default=5, ge=1, le=50)
     # Start triage automatically when synced apps bring new activity (new mail, messages, issues, pull requests).
     event_triage_enabled: bool = False
     event_triage_delay_seconds: int = Field(default=300, ge=30, le=86400)
@@ -138,6 +139,23 @@ class TriageRequest(Contract):
     @classmethod
     def valid_focus(cls, value: str | None) -> str | None:
         return validate_text(value, maximum=300) if value and value.strip() else None
+
+
+TAG = r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$"
+
+
+class ReleaseRequest(Contract):
+    account_id: UUID
+    resource_id: str = Field(min_length=1, max_length=100)
+    tag_name: str = Field(pattern=TAG, description="The new release's tag, for example v1.4.0")
+    previous_tag: str | None = Field(default=None, pattern=TAG, description="Compare against this release")
+    note: str | None = Field(default=None, max_length=500)
+    google_doc: bool = Field(default=False, description="Also draft a Google Doc of the notes")
+
+    @field_validator("note")
+    @classmethod
+    def valid_note(cls, value: str | None) -> str | None:
+        return validate_text(value, maximum=500) if value and value.strip() else None
 
 
 class DraftRequest(Contract):

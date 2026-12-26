@@ -11,8 +11,10 @@ import { timeAgo } from "@/lib/utils";
 import { executeWorkflowAction, type WorkflowAction } from "@/lib/agent";
 import { AgentTracePanel } from "@/components/workspace/agent-trace-panel";
 import { CodeChangePanel, SandboxSettings } from "@/components/workspace/code-change-panel";
+import { ReleasePanel, releaseTarget } from "@/components/workspace/release-panel";
 import {
-  WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, researchWorkItem, runTriage, sandboxRepos,
+  WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, releaseRuns, researchWorkItem, runTriage,
+  sandboxRepos,
   workActivity,
   workItem, workItems, type WorkItem, type WorkItemDetail, type WorkKind, type WorkStatus,
 } from "@/lib/work";
@@ -28,6 +30,9 @@ const ACTIONS: Record<WorkStatus, { label: string; to?: WorkStatus; research?: b
   rejected: [],
 };
 
+const APPROVE_LABEL: Record<string, string> = {
+  github_pull_request: "Approve and open pull request", drive_document: "Approve and create the doc",
+};
 const DRAFTABLE: WorkStatus[] = ["ready", "in_review", "done", "blocked"];
 const ACTIVITY: Record<string, string> = {
   new_email: "New email", new_message: "New Slack message", issue_opened: "Issue opened", issue_updated: "Issue updated",
@@ -40,6 +45,7 @@ function draftTarget(action: WorkflowAction): string {
     const thread = payload.thread_ts ? " (thread reply)" : "";
     return "Slack #" + (payload.channel ?? "channel") + thread;
   }
+  if (action.kind === "drive_document" || action.kind === "github_release") return releaseTarget(action);
   if (action.kind === "github_pull_request") {
     const files = payload.files?.length ? ` (${payload.files.length} files)` : "";
     return "Pull request to " + (payload.repository ?? "") + " " + (payload.base_branch ?? "") + " from " + (payload.branch ?? "") + files;
@@ -67,6 +73,7 @@ export default function BoardPage() {
   const closed = useResource(closedWorkItems);
   const activity = useResource(workActivity);
   const repos = useResource(sandboxRepos);
+  const releases = useResource(releaseRuns);
   const [note, setNote] = useState("");
   const [selected, setSelected] = useState<WorkItemDetail | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -157,6 +164,7 @@ export default function BoardPage() {
         </section>
 
         <SandboxSettings repos={repos.data ?? []} onSaved={reloadRepos} />
+        <ReleasePanel repos={repos.data ?? []} runs={releases.data ?? []} onChange={releases.reload} />
 
         {(activity.data?.length ?? 0) > 0 && (
           <details className="text-sm"><summary className="text-muted">New activity for the next triage ({activity.data?.length})</summary>
@@ -223,7 +231,7 @@ export default function BoardPage() {
                           await executeWorkflowAction(action);
                           return workItem(selected.id);
                         }, "Done. Check the result on the draft.")}>
-                        {action.kind === "github_pull_request" ? "Approve and open pull request" : "Approve and send"}
+                        {APPROVE_LABEL[action.kind ?? ""] ?? "Approve and send"}
                       </Button>
                     )}
                   </li>

@@ -7,7 +7,7 @@ from sqlalchemy.engine import URL, make_url
 
 from backend.connectors.config import ConnectorConfig
 from backend.processing.pipeline.config import PipelineConfig
-from backend.schemas.agent import GrokConfig
+from backend.schemas.agent import AgentModelsConfig, GrokConfig
 from backend.schemas.evidence import EmbeddingConfig, EvidenceConfig
 from backend.schemas.sandbox import SandboxConfig
 from backend.schemas.tracing import TracingConfig
@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     grok: GrokConfig = Field(default_factory=GrokConfig)
+    agent_models: AgentModelsConfig = Field(default_factory=AgentModelsConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     work_board: WorkBoardConfig = Field(default_factory=WorkBoardConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)

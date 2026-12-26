@@ -23,8 +23,10 @@ from backend.connectors.rates import reserve
 from backend.db.models import AgentAction, AgentFile, AgentRun, ConnectorAccount
 from backend.db.session import get_session_factory
 from backend.schemas.agent import (
+    DraftDriveDocument,
     DraftEmail,
     DraftGitHubComment,
+    DraftGitHubRelease,
     DraftSlackMessage,
     Finish,
     Material,
@@ -44,7 +46,7 @@ from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
 from backend.services import agent_actions, agent_files, agent_trace, grok, sandbox, work_board
 from backend.services.access import owner_id
-from backend.services.agent_roles import ROLE_ONLY_TOOLS, instructions, profile, step_limit
+from backend.services.agent_roles import ROLE_ONLY_TOOLS, instructions, model_route, profile, step_limit
 from backend.services.workspace_tools import (
     ACTIVE,
     Context,
@@ -154,6 +156,8 @@ def offered_tools(ctx: Context) -> list[dict[str, object]]:
         for name, enabled in (
             ("draft_slack_message", connectors.slack_write_enabled),
             ("draft_github_comment", connectors.github_write_enabled),
+            ("draft_github_release", connectors.github_write_enabled),
+            ("draft_drive_document", connectors.drive_write_enabled),
         )
         if not enabled
     }
@@ -471,7 +475,7 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
             )
             return {"materials": [entry.model_dump(mode="json")], "facts": result}
         return await native_read(ctx, args)
-    if isinstance(args, (DraftEmail, DraftSlackMessage, DraftGitHubComment)):
+    if isinstance(args, (DraftEmail, DraftSlackMessage, DraftGitHubComment, DraftGitHubRelease, DraftDriveDocument)):
         return await agent_actions.draft(ctx, args)
     if isinstance(args, ListWorkItems):
         return await work_board.list_for_agent(ctx, args)
@@ -626,7 +630,8 @@ async def process_step(identifier: UUID) -> None:
                 raise
             await authorize(ctx)
             await ensure_mutable(ctx, automatic=True)
-            response = await grok.respond(messages, offered_tools(ctx), config)
+            routed, endpoint = model_route(run.role, config, get_settings().agent_models)
+            response = await grok.respond(messages, offered_tools(ctx), routed, endpoint)
         else:
             await authorize(ctx)
             if repeated_call(messages, call):

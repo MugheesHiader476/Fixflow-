@@ -171,3 +171,17 @@ export function checkWorkItem(id: string): Promise<WorkItemDetail> {
 export function workTrace(id: string, signal?: AbortSignal): Promise<WorkTrace> {
   return apiFetch(`/api/work-items/${encodeURIComponent(id)}/trace`, { signal });
 }
+export interface ReleaseInput {
+  account_id: string;
+  resource_id: string;
+  tag_name: string;
+  previous_tag: string | null;
+  note: string | null;
+  google_doc: boolean;
+}
+export function releaseRuns(signal?: AbortSignal): Promise<WorkflowRun[]> {
+  return apiFetch("/api/work-items/releases", { signal });
+}
+export function draftRelease(input: ReleaseInput): Promise<WorkflowRun> {
+  return apiFetch("/api/work-items/releases", { method: "POST", body: JSON.stringify(input) });
+}

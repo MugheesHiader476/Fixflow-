@@ -55,8 +55,15 @@ async def passing_change(item_id: str, world: World) -> CodeChange:
 
 
 async def start(client: httpx.AsyncClient, world: World, scenario: Scenario, item_id: str) -> UUID:
-    if scenario.role == "pm":
-        response = await client.post("/api/work-items/triage", json={})
+    if scenario.role in {"pm", "release"}:
+        start: dict[str, object] = (
+            {"account_id": str(world.accounts["github"]), "resource_id": "123", "tag_name": "v9.9.9"}
+            if scenario.role == "release"
+            else {}
+        )
+        response = await client.post(
+            "/api/work-items/" + ("releases" if scenario.role == "release" else "triage"), json=start
+        )
         assert response.status_code == 202, response.text
         return UUID(response.json()["id"])
     paths: dict[str, tuple[str, dict[str, object] | None]] = {
@@ -85,7 +92,10 @@ async def start(client: httpx.AsyncClient, world: World, scenario: Scenario, ite
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=[scenario.name for scenario in SCENARIOS])
 async def test_golden_scenario(client: httpx.AsyncClient, sandbox_on: World, scenario: Scenario) -> None:
     world = sandbox_on
-    ids = {"github": str(world.accounts["github"]), "gmail": str(world.accounts["gmail"])}
+    ids = {
+        name: str(world.accounts[key])
+        for name, key in (("github", "github"), ("gmail", "gmail"), ("drive", "google_drive"))
+    }
     await client.post(f"/api/work-items/repos/{ids['github']}/123", json={"test_command": "pytest -q"})
     item_id = await accepted_item(client, "Fix rounding in payment totals")
     before = await passing_change(item_id, world)
@@ -128,5 +138,14 @@ def test_every_agent_role_has_golden_scenarios() -> None:
         for name, _ in scenario.plan[:1]
         if name not in (agent_roles.profile(scenario.role).tools or frozenset())
     }
-    risky = {"draft_email", "draft_github_comment", "propose_patch", "run_tests", "submit_review", "submit_qa_report"}
+    risky = {
+        "draft_email",
+        "draft_github_comment",
+        "draft_github_release",
+        "draft_drive_document",
+        "propose_patch",
+        "run_tests",
+        "submit_review",
+        "submit_qa_report",
+    }
     assert risky <= refused
