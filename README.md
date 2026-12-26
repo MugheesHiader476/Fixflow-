@@ -106,7 +106,7 @@ Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id
 
 ## Agent work board
 
-`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Eight agents run on
+`/board` is the start of FixFlow's agent team (design and roadmap: [docs/AGENT_TEAM.md](docs/AGENT_TEAM.md)). Eight agents run on
 the same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
 
 - **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
