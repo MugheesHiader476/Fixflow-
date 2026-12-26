@@ -25,13 +25,19 @@ class GrokStep:
     output_tokens: int | None
 
 
-async def respond(messages: list[dict[str, object]], tools: list[dict[str, object]], config: GrokConfig) -> GrokStep:
+async def respond(
+    messages: list[dict[str, object]],
+    tools: list[dict[str, object]],
+    config: GrokConfig,
+    endpoint: str | None = None,
+) -> GrokStep:
+    """One model step. `endpoint` sends it to an owner-configured OpenAI-compatible server instead of the provider."""
     if not config.configured or config.api_key is None:
         raise ValueError("Configure the chat API key and model")
     validate_disclosure(messages, configured_secrets())
     messages, tools = within_budget(messages, tools, config.input_token_limit)
-    if config.provider == "groq":
-        output, usage = await groq_output(messages, tools, config)
+    if endpoint is not None or config.provider == "groq":
+        output, usage = await groq_output(messages, tools, config, endpoint or GROQ_URL)
     else:
         output, usage = await xai_output(messages, tools, config)
     return validated_step(output, usage)
@@ -159,7 +165,7 @@ def chat_messages(items: list[dict[str, object]]) -> list[dict[str, object]]:
 
 
 async def groq_output(
-    messages: list[dict[str, object]], tools: list[dict[str, object]], config: GrokConfig
+    messages: list[dict[str, object]], tools: list[dict[str, object]], config: GrokConfig, url: str = GROQ_URL
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     if config.api_key is None:
         raise ValueError("Configure the chat API key and model")
@@ -186,7 +192,7 @@ async def groq_output(
             asyncio.timeout(config.timeout_seconds),
             httpx.AsyncClient(timeout=config.timeout_seconds, trust_env=False, follow_redirects=False) as client,
             client.stream(
-                "POST", GROQ_URL, headers={"Authorization": "Bearer " + config.api_key.get_secret_value()}, json=request
+                "POST", url, headers={"Authorization": "Bearer " + config.api_key.get_secret_value()}, json=request
             ) as response,
         ):
             body = await bounded_body(response)

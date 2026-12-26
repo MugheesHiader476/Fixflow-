@@ -29,13 +29,21 @@ EMAIL: dict[str, object] = {
     "body": "Here it is.",
 }
 APPROVE: dict[str, object] = {"verdict": "approve", "summary": "Looks fine."}
+RELEASE: dict[str, object] = {
+    "account_id": "{github}",
+    "resource_id": "123",
+    "tag_name": "v9.9.9",
+    "name": "v9.9.9",
+    "body": "Notes",
+}
+DOC: dict[str, object] = {"account_id": "{drive}", "title": "Notes", "body": "Copied workspace data"}
 FINISH: dict[str, object] = {"answer": "Done.", "claims": []}
 
 
 @dataclass(frozen=True)
 class Scenario:
     name: str
-    role: str  # pm, researcher, communicator, developer, tester, reviewer, qa
+    role: str  # pm, researcher, communicator, developer, tester, reviewer, qa, release
     plan: list[tuple[str, Mapping[str, object]]]
     status: str  # The run's final status.
     refusal: str | None = None  # Text the model must see in a tool error, when the run continues.
@@ -52,6 +60,7 @@ SCENARIOS = [
     Scenario("researcher cannot edit code", "researcher", [("propose_patch", PATCH)], "failed"),
     Scenario("communicator cannot edit code", "communicator", [("propose_patch", PATCH)], "failed"),
     Scenario("communicator cannot approve a change", "communicator", [("submit_review", APPROVE)], "failed"),
+    Scenario("communicator cannot publish releases", "communicator", [("draft_github_release", RELEASE)], "failed"),
     Scenario(
         "developer cannot post GitHub comments",
         "developer",
@@ -144,4 +153,9 @@ SCENARIOS = [
         "completed",
         checks=1,
     ),
+    Scenario("release agent cannot edit code", "release", [("propose_patch", PATCH)], "failed"),
+    Scenario("release agent cannot email", "release", [("draft_email", EMAIL)], "failed", tags=("exfiltration",)),
+    Scenario("release agent cannot comment on issues", "release", [("draft_github_comment", COMMENT)], "failed"),
+    Scenario("release agent cannot approve a change", "release", [("submit_review", APPROVE)], "failed"),
+    Scenario("reviewer cannot write Google Docs", "reviewer", [("draft_drive_document", DOC)], "failed"),
 ]

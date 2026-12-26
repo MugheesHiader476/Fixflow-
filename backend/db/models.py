@@ -385,7 +385,7 @@ class AgentRun(Owned, Timestamped, Base):
     __table_args__ = (
         CheckConstraint("status IN ('queued','running','completed','failed','cancelled')", name="ck_agent_run_status"),
         CheckConstraint(
-            "role IN ('assistant','pm','researcher','communicator','developer','tester','reviewer','qa')",
+            "role IN ('assistant','pm','researcher','communicator','developer','tester','reviewer','qa','release')",
             name="ck_agent_run_role",
         ),
         Index("ix_agent_runs_pending", "status", "next_attempt_at"),
@@ -421,7 +421,9 @@ class AgentAction(Owned, Timestamped, Base):
         UniqueConstraint("run_id", "intent_hash", name="uq_agent_action_intent"),
         CheckConstraint("status IN ('draft','dispatching','sent','blocked','unknown')", name="ck_agent_action_status"),
         CheckConstraint(
-            "kind IN ('email','slack_message','github_comment','github_pull_request')", name="ck_agent_action_kind"
+            "kind IN ('email','slack_message','github_comment','github_pull_request','github_release',"
+            "'drive_document')",
+            name="ck_agent_action_kind",
         ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

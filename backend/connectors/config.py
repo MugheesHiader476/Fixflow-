@@ -28,6 +28,8 @@ class ConnectorConfig(Contract):
     # Board agents may draft Slack messages and GitHub comments; each still needs the owner's approval to post.
     slack_write_enabled: bool = False
     github_write_enabled: bool = False
+    # Agents may draft Google Docs; the owner approves each, and FixFlow can then only touch files it created.
+    drive_write_enabled: bool = False
     request_timeout_seconds: float = Field(default=30, gt=0, le=120)
     max_response_bytes: int = Field(default=50 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
     page_size: int = Field(default=25, ge=1, le=100)

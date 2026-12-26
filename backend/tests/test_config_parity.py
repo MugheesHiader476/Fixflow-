@@ -15,7 +15,18 @@ from pydantic import BaseModel, SecretStr, TypeAdapter
 from backend.config import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
-NESTED = ("pipeline", "connectors", "evidence", "embeddings", "grok", "security", "work_board", "sandbox", "tracing")
+NESTED = (
+    "pipeline",
+    "connectors",
+    "evidence",
+    "embeddings",
+    "grok",
+    "agent_models",
+    "security",
+    "work_board",
+    "sandbox",
+    "tracing",
+)
 
 # Pipeline tuning beyond these operator-facing fields stays in the validated `PIPELINE` JSON object.
 PIPELINE_EXPOSED = {

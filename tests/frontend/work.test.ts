@@ -91,6 +91,22 @@ describe("sandbox build contracts", () => {
   });
 });
 
+describe("release notes contracts", () => {
+  const release = {
+    ...draft, kind: "github_release",
+    payload: { repository: "acme/payments", tag_name: "v1.4.0", name: "v1.4.0", body: "Fixes", target: "main" },
+  };
+  it("accepts release and Google Doc drafts on items and rejects unknown kinds", () => {
+    const doc = { ...draft, kind: "drive_document", payload: { title: "Release notes", body: "Fixes" } };
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, actions: [release, doc] })).toBe(true);
+    expect(validResponse(`/api/work-items/${id}`, { ...detail, actions: [{ ...doc, kind: "drive_folder" }] })).toBe(false);
+  });
+  it("validates release runs as workflow runs", () => {
+    expect(validResponse("/api/work-items/releases", [{ id }])).toBe(false);
+    expect(validResponse("/api/work-items/releases", { id }, "POST")).toBe(false);
+  });
+});
+
 describe("work board gateway routes", () => {
   beforeEach(() => {
     vi.stubEnv("CONNECTORS__PUBLIC_URL", "");
@@ -101,10 +117,10 @@ describe("work board gateway routes", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
   it("allows only the board routes the page uses", async () => {
-    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", "api/work-items/repos", `api/work-items/${id}`, `api/work-items/${id}/trace`]) {
+    for (const path of ["api/work-items", "api/work-items/closed", "api/work-items/events", "api/work-items/repos", "api/work-items/releases", `api/work-items/${id}`, `api/work-items/${id}/trace`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`), path)).status).toBe(200);
     }
-    for (const path of ["api/work-items", "api/work-items/triage", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`,
+    for (const path of ["api/work-items", "api/work-items/triage", "api/work-items/releases", `api/work-items/${id}/transition`, `api/work-items/${id}/research`, `api/work-items/${id}/draft`,
       `api/work-items/${id}/build`, `api/work-items/${id}/pull-request`, `api/work-items/${id}/checks`, `api/work-items/repos/${id}/42`]) {
       expect((await proxyBackend(new Request(`http://localhost/api/backend/${path}`, { method: "POST" }), path)).status).toBe(200);
     }

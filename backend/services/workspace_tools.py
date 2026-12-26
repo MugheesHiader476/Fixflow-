@@ -24,8 +24,10 @@ from backend.db.session import get_session_factory
 from backend.repositories.parsed import parsed_identity, parsed_source
 from backend.repositories.source_access import accessible_source
 from backend.schemas.agent import (
+    DraftDriveDocument,
     DraftEmail,
     DraftGitHubComment,
+    DraftGitHubRelease,
     DraftSlackMessage,
     Finish,
     Material,
@@ -132,6 +134,16 @@ OUTBOX_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
         "Prepare a comment on an issue or pull request in a selected repository. The owner reviews and posts "
         "it. Cite evidence_ids used.",
     ),
+    "draft_github_release": (
+        DraftGitHubRelease,
+        "Prepare release notes for a selected repository under a new tag. After the owner approves, it is created "
+        "on GitHub as an unpublished draft release. Cite evidence_ids used.",
+    ),
+    "draft_drive_document": (
+        DraftDriveDocument,
+        "Prepare a Google Doc (title and text). After the owner approves, it is created in their My Drive. Cite "
+        "evidence_ids used.",
+    ),
 }
 # Code tools for developer and tester agents. The test command is the owner's, never the model's.
 CODE_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
@@ -177,6 +189,8 @@ PROVIDER_TOOLS: dict[str, frozenset[str]] = {
     "draft_email": frozenset({"gmail"}),
     "draft_slack_message": frozenset({"slack"}),
     "draft_github_comment": frozenset({"github"}),
+    "draft_github_release": frozenset({"github"}),
+    "draft_drive_document": frozenset({"google_drive"}),
 }
 
 

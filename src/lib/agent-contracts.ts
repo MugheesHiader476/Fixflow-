@@ -56,6 +56,7 @@ function run(value: unknown): boolean {
 }
 export function validWorkflowResponse(path: string, value: unknown): boolean {
   if (path.includes("/actions/")) return action(value);
-  const collection = path === "/api/agent/runs" || path === "/api/chat/messages" || path.endsWith("/thread");
+  const collection = path === "/api/agent/runs" || path === "/api/chat/messages" || path.endsWith("/thread")
+    || path === "/api/work-items/releases";
   return collection && Array.isArray(value) ? value.length <= 20 && value.every(run) : run(value);
 }

@@ -1,8 +1,10 @@
 """Owner-scoped bounded workspace workflows; model tool arguments grant no permissions."""
 
+import re
 from datetime import date, datetime
 from email.utils import parseaddr
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -50,6 +52,72 @@ class GrokConfig(Contract):
     @property
     def configured(self) -> bool:
         return bool(self.api_key and self.model)
+
+
+MODEL_NAME = re.compile(r"^[a-zA-Z0-9._:-]+(/[a-zA-Z0-9._:-]+)?$")
+ROUTABLE_ROLES = frozenset(
+    {"assistant", "pm", "researcher", "communicator", "developer", "tester", "reviewer", "qa", "release"}
+)
+
+
+class AgentModelsConfig(Contract):
+    """Optional per-role model routing. Unset roles use GROK__MODEL on GROK__PROVIDER.
+
+    `role_models` picks another model on the same provider for a role (for example a small model for triage).
+    `local_roles` sends those roles to an OpenAI-compatible server instead, such as Ollama, llama.cpp or vLLM on
+    a machine you control, so their workspace content never reaches the cloud provider.
+    """
+
+    role_models: dict[str, str] = Field(default_factory=dict)
+    local_base_url: str | None = Field(default=None, max_length=300)
+    local_model: str | None = Field(default=None, max_length=100)
+    local_api_key: SecretStr | None = None
+    local_roles: list[str] = Field(default_factory=list, max_length=9)
+
+    @field_validator("local_base_url", "local_model", "local_api_key", mode="before")
+    @classmethod
+    def optional_value(cls, value: object) -> object:
+        return None if value == "" else value
+
+    @field_validator("role_models")
+    @classmethod
+    def known_role_models(cls, value: dict[str, str]) -> dict[str, str]:
+        for role, model in value.items():
+            if role not in ROUTABLE_ROLES or not MODEL_NAME.fullmatch(model) or len(model) > 100:
+                raise ValueError("Use known agent roles and plain model names in AGENT_MODELS__ROLE_MODELS")
+        return value
+
+    @field_validator("local_roles")
+    @classmethod
+    def known_local_roles(cls, value: list[str]) -> list[str]:
+        if not set(value) <= ROUTABLE_ROLES:
+            raise ValueError("AGENT_MODELS__LOCAL_ROLES lists an unknown agent role")
+        return value
+
+    @field_validator("local_base_url")
+    @classmethod
+    def plain_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+            raise ValueError("AGENT_MODELS__LOCAL_BASE_URL must be an http(s) address without credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("AGENT_MODELS__LOCAL_BASE_URL must not have a query or fragment")
+        return value.rstrip("/")
+
+    @field_validator("local_model")
+    @classmethod
+    def plain_model(cls, value: str | None) -> str | None:
+        if value is not None and not MODEL_NAME.fullmatch(value):
+            raise ValueError("AGENT_MODELS__LOCAL_MODEL must be a plain model name")
+        return value
+
+    @model_validator(mode="after")
+    def local_route_complete(self) -> "AgentModelsConfig":
+        if self.local_roles and (self.local_base_url is None or self.local_model is None):
+            raise ValueError("Set AGENT_MODELS__LOCAL_BASE_URL and AGENT_MODELS__LOCAL_MODEL for local roles")
+        return self
 
 
 class RunRequest(Contract):
@@ -156,6 +224,44 @@ class DraftGitHubComment(ToolArgs):
     @classmethod
     def valid_body(cls, value: str) -> str:
         return validate_text(value, maximum=8000)
+
+
+class DraftGitHubRelease(ToolArgs):
+    resource_id: str = Field(min_length=1, max_length=100, description="Selected repository numeric ID")
+    tag_name: str = Field(
+        min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", description="For example v1.4.0"
+    )
+    name: str = Field(min_length=1, max_length=200, description="Release title")
+    body: str = Field(min_length=1, max_length=8000, description="Release notes in Markdown")
+    evidence_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("name", "body")
+    @classmethod
+    def valid_text(cls, value: str) -> str:
+        return validate_text(value, maximum=8000)
+
+    @field_validator("tag_name")
+    @classmethod
+    def safe_tag(cls, value: str) -> str:
+        if ".." in value or value.endswith((".", "/", ".lock")) or "//" in value:
+            raise ValueError("Use a plain tag name such as v1.4.0")
+        return value
+
+
+class DraftDriveDocument(ToolArgs):
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=20000, description="Document text; Markdown headings are kept")
+    evidence_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("title")
+    @classmethod
+    def valid_title(cls, value: str) -> str:
+        return validate_text(value, maximum=200)
+
+    @field_validator("body")
+    @classmethod
+    def valid_body(cls, value: str) -> str:
+        return validate_text(value, maximum=20000)
 
 
 class Material(Contract):

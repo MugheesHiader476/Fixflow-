@@ -17,6 +17,7 @@ from backend.db.models import AgentRun, CodeChange, WorkItem
 from backend.db.session import get_session_factory
 from backend.schemas.agent import RunRequest
 from backend.schemas.sandbox import BuildRequest
+from backend.schemas.work import ReleaseRequest
 from backend.services import agent, sandbox, work_board, work_events
 from backend.services.access import owner_id
 
@@ -263,6 +264,57 @@ async def start_checks(db: AsyncSession, identifier: UUID) -> tuple[WorkItem, Ag
         raise HTTPException(429, "Review limit for this work item reached")
     run = await start_check(db, item, "reviewer")
     return await work_board.owned_item(db, identifier), run
+
+
+async def start_release(db: AsyncSession, payload: ReleaseRequest) -> AgentRun:
+    """Owner-started release notes for one selected repository. The draft release waits for the owner's approval
+    and is created on GitHub unpublished."""
+    settings = get_settings()
+    if not settings.connectors.github_write_enabled:
+        raise HTTPException(503, "Set CONNECTORS__GITHUB_WRITE_ENABLED=true to draft GitHub releases")
+    if payload.google_doc and not settings.connectors.drive_write_enabled:
+        raise HTTPException(503, "Set CONNECTORS__DRIVE_WRITE_ENABLED=true to draft Google Docs")
+    owner = owner_id(db)
+    await sandbox.selected_repo(db, owner, payload.account_id, payload.resource_id)
+    recent = await db.scalar(
+        select(func.count())
+        .select_from(AgentRun)
+        .where(AgentRun.owner_id == owner, AgentRun.role == "release", AgentRun.created_at >= work_board.day_start())
+    )
+    if (recent or 0) >= settings.work_board.release_runs_per_day:
+        raise HTTPException(429, "Daily release notes limit reached; try again tomorrow or raise the limit")
+    running = await db.scalar(
+        select(AgentRun.id).where(
+            AgentRun.owner_id == owner, AgentRun.role == "release", AgentRun.status.in_(ACTIVE_RUN)
+        )
+    )
+    if running is not None:
+        raise HTTPException(409, "Release notes are already being written")
+    repository = await sandbox.repo_name(db, payload.account_id, payload.resource_id)
+    briefing: dict[str, object] = {
+        "release": {
+            "account_id": str(payload.account_id),
+            "resource_id": payload.resource_id,
+            "repository": repository,
+            "tag_name": payload.tag_name,
+            "previous_tag": payload.previous_tag,
+            "google_doc_requested": payload.google_doc,
+        },
+        **({"owner_note": payload.note} if payload.note else {}),
+    }
+    question = f"Draft release notes for {repository} as {payload.tag_name}"
+    return await agent.create(db, RunRequest(question=question), role="release", briefing=briefing)
+
+
+async def recent_releases(db: AsyncSession) -> list[AgentRun]:
+    return list(
+        await db.scalars(
+            select(AgentRun)
+            .where(AgentRun.owner_id == owner_id(db), AgentRun.role == "release")
+            .order_by(AgentRun.created_at.desc())
+            .limit(5)
+        )
+    )
 
 
 async def start_testing(db: AsyncSession, item: WorkItem, change: CodeChange) -> AgentRun:
