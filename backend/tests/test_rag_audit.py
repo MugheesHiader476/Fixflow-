@@ -115,9 +115,9 @@ async def dated(client: httpx.AsyncClient, body: str, day: str) -> UUID:
     return identifier
 
 
-async def chat_search(question: str, **options: object) -> list[str]:
+async def chat_search(question: str, *, after: date | None = None, before: date | None = None) -> list[str]:
     request = EvidenceRequest(
-        question=question, project="Atlas", max_passages=1, expand_context=False, **options
+        question=question, project="Atlas", max_passages=1, expand_context=False, after=after, before=before
     )
     async with get_session_factory()() as db:
         db.info["owner_id"] = "user_test"
