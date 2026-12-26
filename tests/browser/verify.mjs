@@ -92,7 +92,8 @@ try {
     await expect(page.getByText(/1 stored documents/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Retry search preparation" })).toHaveCount(0);
     const completedPolls = polls;
-    await page.waitForTimeout(2300);
+    // Proving that polling stopped means watching for an absence, which no observable condition can signal.
+    await page.waitForTimeout(2300); // eslint-disable-line sonarjs/no-fixed-wait-in-tests
     assert.equal(polls, completedPolls, "Terminal parsing status must stop polling");
     await page.screenshot({ path: resolve(output, "parsing-sources.png"), fullPage: true });
   });
