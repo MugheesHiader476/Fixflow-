@@ -106,7 +106,7 @@ Chat uses `POST/GET /api/chat/messages`, `GET /api/chat/messages/{id}` and `/{id
 
 ## Agent work board
 
-`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Three agents run on
+`/board` is the start of FixFlow's agent team (design and roadmap: [AGENT_TEAM.md](AGENT_TEAM.md)). Five agents run on
 the same durable, permission-checked loop as workspace chat, each with its own prompt and tool allowlist:
 
 - **Manager (triage):** press **Run triage**, optionally with a focus. It reads recent activity in your connected apps,
@@ -117,11 +117,21 @@ the same durable, permission-checked loop as workspace chat, each with its own p
 - **Communicator:** on an accepted item, press **Draft replies**, optionally saying what the reply should say. It
   drafts an email reply, a Slack message or a GitHub comment from the item and its research. Each draft waits on the
   item for you to read and press **Approve and send**; nothing goes out automatically.
+- **Developer and tester:** on an accepted item, choose a repository and press **Build a fix**. A developer agent
+  writes a change and runs your repository's test command in the sandbox container; if the tests pass, a tester agent
+  adds tests (it may only change test files) and the item moves to `in review`. Press **Prepare pull request**, read
+  the draft, then **Approve and open pull request** to open a draft pull request on a new branch.
 
 The manager and researcher cannot send email, prepare files or change anything outside the board. The communicator only
 drafts. Slack and GitHub drafts are off until you enable them: set `CONNECTORS__SLACK_WRITE_ENABLED=true`, add the
 `chat:write` user scope to your Slack app and reconnect Slack; set `CONNECTORS__GITHUB_WRITE_ENABLED=true` and give the
 GitHub App Issues and Pull requests write permission.
+
+Builds need the sandbox runner, a separate container that holds no FixFlow secrets: set `SANDBOX__RUNNER_TOKEN` to 32
+or more random characters, run `docker compose --profile sandbox up -d`, and set each repository's setup and test
+commands under **Sandbox test commands** on `/board`. Opening pull requests also needs
+`CONNECTORS__GITHUB_WRITE_ENABLED=true` and **Contents: write** on the GitHub App. Test commands can reach the
+internet, so only build repositories whose code you trust.
 
 New mail, Slack messages, issues and pull requests that arrive through incremental syncs are listed on `/board` and
 handed to the next triage. To triage automatically when they arrive, set `WORK_BOARD__EVENT_TRIAGE_ENABLED=true`.

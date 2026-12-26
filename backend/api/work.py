@@ -1,4 +1,4 @@
-"""Owner-scoped agent work board: list and move items, run manager triage, start research on one item."""
+"""Owner-scoped agent work board: items, triage, research, drafting, builds, sandbox repositories, pull requests."""
 
 from typing import Annotated
 from uuid import UUID
@@ -7,9 +7,10 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.db.models import AgentRun
+from backend.db.models import AgentRun, CodeChange
 from backend.db.session import get_session
-from backend.schemas.agent import RunView
+from backend.schemas.agent import ActionView, RunView
+from backend.schemas.sandbox import BuildRequest, RepoSettings, SandboxRepoView
 from backend.schemas.work import (
     DraftRequest,
     TriageRequest,
@@ -19,7 +20,7 @@ from backend.schemas.work import (
     WorkItemView,
     WorkTransition,
 )
-from backend.services import agent, work_agents, work_board, work_events
+from backend.services import agent, agent_actions, sandbox, work_agents, work_board, work_events
 from backend.services.access import owner_id
 
 router = APIRouter(prefix="/work-items")
@@ -27,19 +28,24 @@ Database = Annotated[AsyncSession, Depends(get_session)]
 
 
 async def with_actions(db: AsyncSession, item_detail: WorkItemDetail) -> WorkItemDetail:
-    """Outbox drafts from this item's communicator runs, through the same access checks as chat results."""
+    """Outbox drafts and the code change of this item, through the same access checks as chat results."""
     runs = await db.scalars(
         select(AgentRun)
         .where(
             AgentRun.work_item_id == item_detail.id,
             AgentRun.owner_id == owner_id(db),
-            AgentRun.role == "communicator",
+            AgentRun.role.in_(("communicator", "developer", "tester")),
         )
         .order_by(AgentRun.created_at.desc())
-        .limit(5)
+        .limit(8)
     )
-    actions = [action for run in list(runs) for action in (await agent.view(db, run)).actions]
-    return item_detail.model_copy(update={"actions": actions})
+    actions: list[ActionView] = [action for run in list(runs) for action in (await agent.view(db, run)).actions]
+    change = await db.scalar(
+        select(CodeChange).where(CodeChange.work_item_id == item_detail.id, CodeChange.owner_id == owner_id(db))
+    )
+    return item_detail.model_copy(
+        update={"actions": actions, "change": sandbox.change_view(change) if change is not None else None}
+    )
 
 
 @router.get("", response_model=list[WorkItemView])
@@ -61,6 +67,17 @@ async def events(db: Database) -> list[WorkEventView]:
 @router.post("", response_model=WorkItemDetail, status_code=201)
 async def create(payload: WorkItemCreate, db: Database) -> WorkItemDetail:
     return await work_board.detail(db, await work_board.create_by_owner(db, payload))
+
+
+@router.get("/repos", response_model=list[SandboxRepoView])
+async def repos(db: Database) -> list[SandboxRepoView]:
+    """Connected GitHub repositories and the owner's sandbox setup and test commands for each."""
+    return await sandbox.list_repos(db)
+
+
+@router.post("/repos/{account_id}/{resource_id}", response_model=SandboxRepoView)
+async def save_repo(account_id: UUID, resource_id: str, payload: RepoSettings, db: Database) -> SandboxRepoView:
+    return await sandbox.save_repo(db, account_id, resource_id, payload)
 
 
 @router.post("/triage", response_model=RunView, status_code=202)
@@ -90,3 +107,17 @@ async def research(identifier: UUID, db: Database) -> WorkItemDetail:
 async def draft(identifier: UUID, payload: DraftRequest, db: Database) -> WorkItemDetail:
     item, _ = await work_agents.start_drafting(db, identifier, payload.note)
     return await with_actions(db, await work_board.detail(db, item))
+
+
+@router.post("/{identifier}/build", response_model=WorkItemDetail, status_code=202)
+async def build(identifier: UUID, payload: BuildRequest, db: Database) -> WorkItemDetail:
+    item, _ = await work_agents.start_build(db, identifier, payload)
+    return await with_actions(db, await work_board.detail(db, item))
+
+
+@router.post("/{identifier}/pull-request", response_model=WorkItemDetail, status_code=201)
+async def pull_request(identifier: UUID, db: Database) -> WorkItemDetail:
+    """Draft a pull request for the item's passing change. Opening it still needs the owner's approval."""
+    item = await work_board.owned_item(db, identifier, lock=True)
+    await agent_actions.prepare_pull_request(db, item)
+    return await with_actions(db, await work_board.detail(db, await work_board.owned_item(db, identifier)))

@@ -1,0 +1,10 @@
+# Sandbox runner for FixFlow developer and tester agents. Holds no database or provider credentials.
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends git nodejs npm ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /runner
+COPY backend/sandbox/runner.py ./runner.py
+RUN useradd --uid 10002 --create-home runner
+USER runner
+CMD ["python", "/runner/runner.py"]

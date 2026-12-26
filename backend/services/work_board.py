@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError, string
-from backend.db.models import AgentRun, ConnectorAccount, WorkItem, WorkItemEvent
+from backend.db.models import AgentRun, CodeChange, ConnectorAccount, WorkItem, WorkItemEvent
 from backend.db.session import get_session_factory
 from backend.schemas.agent import Finish
 from backend.schemas.work import (
@@ -48,7 +48,12 @@ OWNER_TRANSITIONS: dict[str, frozenset[str]] = {
 SYSTEM_TRANSITIONS: dict[str, frozenset[str]] = {
     "ready": frozenset({"in_progress"}),
     "in_progress": frozenset({"in_review", "blocked"}),
+    # Only an owner-started build re-enters work from review or blocked.
+    "in_review": frozenset({"in_progress"}),
+    "blocked": frozenset({"in_progress"}),
 }
+# Roles whose runs own an item's `in_progress` state.
+WORKING_ROLES = ("researcher", "developer", "tester")
 OPEN_TITLE = text("status NOT IN ('done','rejected')")
 PUNCTUATION = re.compile(r"[\W_]+", re.UNICODE)
 
@@ -372,7 +377,7 @@ async def run_finished(db: AsyncSession, run: AgentRun) -> None:
             answer = Finish.model_validate(run.answer) if run.answer else None
             await log(db, item, "communicator", "drafts", {"answer": answer.answer[:2000] if answer else ""}, run.id)
         return
-    if run.role != "researcher" or run.work_item_id is None:
+    if run.role not in WORKING_ROLES or run.work_item_id is None:
         return
     item = await db.scalar(
         select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id).with_for_update()
@@ -380,6 +385,9 @@ async def run_finished(db: AsyncSession, run: AgentRun) -> None:
     if item is None:
         return
     answer = Finish.model_validate(run.answer) if run.answer else None
+    if run.role in {"developer", "tester"}:
+        await code_run_finished(db, item, run, answer)
+        return
     await log(
         db,
         item,
@@ -398,15 +406,44 @@ async def run_finished(db: AsyncSession, run: AgentRun) -> None:
     await system_transition(db, item, "in_review", "researcher", {}, run.id)
 
 
+async def code_run_finished(db: AsyncSession, item: WorkItem, run: AgentRun, answer: Finish | None) -> None:
+    """Developer done: tester takes over only if the change passed. Tester done: the owner reviews."""
+    change = await db.scalar(
+        select(CodeChange).where(CodeChange.work_item_id == item.id, CodeChange.owner_id == item.owner_id)
+    )
+    test = change.last_test if change is not None and change.last_test else {}
+    passed = change is not None and change.status == "passed"
+    await log(
+        db,
+        item,
+        run.role,
+        "build" if run.role == "developer" else "test",
+        {
+            "answer": answer.answer[:2000] if answer else "",
+            "limitations": [value[:300] for value in (answer.limitations if answer else [])][:5],
+            "change_status": change.status if change is not None else "none",
+            "files": [string(entry.get("path")) for entry in change.files][:20] if change is not None else [],
+            "test_status": test.get("status", "not_run"),
+        },
+        run.id,
+    )
+    if run.role == "tester":
+        await system_transition(db, item, "in_review", "tester", {"tests_passed": passed}, run.id)
+    elif not passed:
+        await system_transition(
+            db, item, "blocked", "system", {"reason": "The developer finished without a passing test run"}, run.id
+        )
+
+
 async def run_stopped(db: AsyncSession, run: AgentRun) -> None:
-    if run.role != "researcher" or run.work_item_id is None:
+    if run.role not in WORKING_ROLES or run.work_item_id is None:
         return
     item = await db.scalar(
         select(WorkItem).where(WorkItem.id == run.work_item_id, WorkItem.owner_id == run.owner_id).with_for_update()
     )
     if item is not None:
         await system_transition(
-            db, item, "blocked", "system", {"reason": (run.error or "The research run stopped")[:300]}, run.id
+            db, item, "blocked", "system", {"reason": (run.error or f"The {run.role} run stopped")[:300]}, run.id
         )
 
 
@@ -420,8 +457,10 @@ async def reconcile_stopped_runs() -> int:
                 .join(AgentRun, AgentRun.work_item_id == WorkItem.id)
                 .where(
                     WorkItem.status == "in_progress",
-                    AgentRun.role == "researcher",
+                    AgentRun.role.in_(WORKING_ROLES),
                     AgentRun.status.in_(("failed", "cancelled", "completed")),
+                    # A developer that passed stays in progress until the scheduler starts the tester.
+                    ~((AgentRun.role == "developer") & (AgentRun.status == "completed")),
                     AgentRun.created_at
                     == select(func.max(AgentRun.created_at))
                     .where(AgentRun.work_item_id == WorkItem.id)

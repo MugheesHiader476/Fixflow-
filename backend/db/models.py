@@ -384,7 +384,9 @@ class AgentRun(Owned, Timestamped, Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint("status IN ('queued','running','completed','failed','cancelled')", name="ck_agent_run_status"),
-        CheckConstraint("role IN ('assistant','pm','researcher','communicator')", name="ck_agent_run_role"),
+        CheckConstraint(
+            "role IN ('assistant','pm','researcher','communicator','developer','tester')", name="ck_agent_run_role"
+        ),
         Index("ix_agent_runs_pending", "status", "next_attempt_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -417,7 +419,9 @@ class AgentAction(Owned, Timestamped, Base):
         UniqueConstraint("run_id", "payload_hash", name="uq_agent_action_payload"),
         UniqueConstraint("run_id", "intent_hash", name="uq_agent_action_intent"),
         CheckConstraint("status IN ('draft','dispatching','sent','blocked','unknown')", name="ck_agent_action_status"),
-        CheckConstraint("kind IN ('email','slack_message','github_comment')", name="ck_agent_action_kind"),
+        CheckConstraint(
+            "kind IN ('email','slack_message','github_comment','github_pull_request')", name="ck_agent_action_kind"
+        ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     run_id: Mapped[UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True)
@@ -512,3 +516,59 @@ class WorkEvent(Owned, Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     triaged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     triage_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+
+
+class SandboxRepo(Owned, Timestamped, Base):
+    """Owner-set commands for testing one selected repository in the sandbox. Agents cannot change them."""
+
+    __tablename__ = "sandbox_repos"
+    __table_args__ = (UniqueConstraint("account_id", "resource_id", name="uq_sandbox_repo"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("connector_accounts.id", ondelete="CASCADE"), index=True)
+    resource_id: Mapped[str] = mapped_column(String(100))
+    setup_command: Mapped[str] = mapped_column(String(500), default="", server_default="")
+    test_command: Mapped[str] = mapped_column(String(500))
+
+
+class CodeChange(Owned, Timestamped, Base):
+    """The proposed file contents for one work item and repository; built by developer and tester agents."""
+
+    __tablename__ = "code_changes"
+    __table_args__ = (
+        CheckConstraint("status IN ('draft','testing','passed','failed','opened')", name="ck_code_change_status"),
+        UniqueConstraint("work_item_id", name="uq_code_change_item"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    work_item_id: Mapped[UUID] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"))
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("connector_accounts.id", ondelete="CASCADE"), index=True)
+    resource_id: Mapped[str] = mapped_column(String(100))
+    repository: Mapped[str] = mapped_column(String(200))
+    base_branch: Mapped[str] = mapped_column(String(255))
+    base_sha: Mapped[str] = mapped_column(String(64))
+    summary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    files: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list, server_default="[]")
+    files_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    status: Mapped[str] = mapped_column(String(20), default="draft", server_default="draft")
+    last_test: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+
+
+class SandboxJob(Owned, Timestamped, Base):
+    """One test run of a code change snapshot, claimed and executed by the sandbox runner."""
+
+    __tablename__ = "sandbox_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','passed','failed','error','timeout')", name="ck_sandbox_job_status"
+        ),
+        Index("ix_sandbox_jobs_queue", "status", "created_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    change_id: Mapped[UUID] = mapped_column(ForeignKey("code_changes.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
+    files_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20), default="queued", server_default="queued")
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    output: Mapped[str] = mapped_column(Text, default="", server_default="")
+    diff: Mapped[str] = mapped_column(Text, default="", server_default="")
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

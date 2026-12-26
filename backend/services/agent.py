@@ -36,11 +36,12 @@ from backend.schemas.agent import (
 )
 from backend.schemas.connectors import Selection
 from backend.schemas.pipeline import digest
+from backend.schemas.sandbox import ProposePatch, RunTests
 from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.security.policy import POLICY_VERSION, PolicyViolation, redact, serialized_size, validate_disclosure
 from backend.security.prompt import SYSTEM_PROMPT
 from backend.security.runtime import configured_secrets, request_policy
-from backend.services import agent_actions, agent_files, grok, work_board
+from backend.services import agent_actions, agent_files, grok, sandbox, work_board
 from backend.services.access import owner_id
 from backend.services.agent_roles import ROLE_ONLY_TOOLS, instructions, profile, step_limit
 from backend.services.workspace_tools import (
@@ -69,7 +70,9 @@ WHITESPACE = re.compile(r"[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202
 
 MODEL_MATERIAL_FIELDS = ("id", "title", "text", "warning")
 # Bookkeeping for the server and UI; the model never needs it to answer or cite.
-SERVER_ONLY_RESULT_FIELDS = frozenset({"embedding_calls", "embedding_input_tokens", "pending_source_id"})
+SERVER_ONLY_RESULT_FIELDS = frozenset(
+    {"embedding_calls", "embedding_input_tokens", "pending_source_id", "pending_job_id"}
+)
 
 
 def model_output(result: dict[str, object]) -> dict[str, object]:
@@ -418,6 +421,8 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
         ) from error
     validate_disclosure(args.model_dump(mode="json"), configured_secrets())
     await check_references(ctx, name, args)
+    if call.get("waiting_job_id"):
+        return await sandbox.job_result(ctx, UUID(string(call["waiting_job_id"])))
     if call.get("waiting_source_id"):
         return await read_canonical(
             ctx,
@@ -471,6 +476,10 @@ async def dispatch(ctx: Context, call: dict[str, object]) -> dict[str, object]:
         return await work_board.list_for_agent(ctx, args)
     if isinstance(args, ProposeWorkItem):
         return await work_board.propose(ctx, args)
+    if isinstance(args, ProposePatch):
+        return await sandbox.propose_patch(ctx, args)
+    if isinstance(args, RunTests):
+        return await sandbox.run_tests(ctx, args)
     if isinstance(args, Finish):
         validate_disclosure(args.model_dump(mode="json"), configured_secrets())
         await authorize(ctx, native=True)
@@ -507,7 +516,11 @@ async def process_step(identifier: UUID) -> None:
         if not config.configured or run.model != config.model:
             run.status, run.error = "failed", "Grok model/key configuration is missing or changed"
             return
-        if now - run.created_at > timedelta(seconds=config.run_timeout_seconds):
+        run_seconds = config.run_timeout_seconds
+        if run.role in {"developer", "tester"}:
+            # Sandbox test runs take minutes each; allow a few on top of the model time.
+            run_seconds += 3 * get_settings().sandbox.job_timeout_seconds
+        if now - run.created_at > timedelta(seconds=run_seconds):
             run.status, run.error = "failed", "Workflow deadline exceeded; narrow the task or retry explicitly"
             return
         ctx = context(run)
@@ -651,7 +664,11 @@ async def process_step(identifier: UUID) -> None:
             run.messages = [*run.messages, *response.output]
             run.pending_calls = response.calls
         elif call:
-            if result.get("pending_source_id"):
+            if result.get("pending_job_id"):
+                # Sandbox runs take minutes; check again without spending a model step.
+                run.pending_calls = [{**call, "waiting_job_id": result["pending_job_id"]}, *run.pending_calls[1:]]
+                run.next_attempt_at = datetime.now(UTC) + timedelta(seconds=5)
+            elif result.get("pending_source_id"):
                 waiting = {
                     **call,
                     "waiting_source_id": result["pending_source_id"],

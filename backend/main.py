@@ -21,6 +21,7 @@ from backend.api.connectors import router as connector_router
 from backend.api.evidence import router as evidence_router
 from backend.api.middleware import RequestGuardMiddleware
 from backend.api.routes import router
+from backend.api.sandbox import internal_router as sandbox_router
 from backend.api.work import router as work_router
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError
@@ -175,6 +176,7 @@ app.include_router(agent_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
 app.include_router(work_router, prefix="/api")
 app.include_router(events_router)
+app.include_router(sandbox_router)
 
 
 @app.exception_handler(ConnectorError)

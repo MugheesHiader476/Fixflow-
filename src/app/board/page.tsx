@@ -9,8 +9,10 @@ import { Button } from "@/components/ui/button";
 import { useResource } from "@/lib/use-resource";
 import { timeAgo } from "@/lib/utils";
 import { executeWorkflowAction, type WorkflowAction } from "@/lib/agent";
+import { CodeChangePanel, SandboxSettings } from "@/components/workspace/code-change-panel";
 import {
-  WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, researchWorkItem, runTriage, workActivity,
+  WORK_COLUMNS, closedWorkItems, createWorkItem, draftReplies, moveWorkItem, researchWorkItem, runTriage, sandboxRepos,
+  workActivity,
   workItem, workItems, type WorkItem, type WorkItemDetail, type WorkKind, type WorkStatus,
 } from "@/lib/work";
 
@@ -37,6 +39,10 @@ function draftTarget(action: WorkflowAction): string {
     const thread = payload.thread_ts ? " (thread reply)" : "";
     return "Slack #" + (payload.channel ?? "channel") + thread;
   }
+  if (action.kind === "github_pull_request") {
+    const files = payload.files?.length ? ` (${payload.files.length} files)` : "";
+    return "Pull request to " + (payload.repository ?? "") + " " + (payload.base_branch ?? "") + " from " + (payload.branch ?? "") + files;
+  }
   if (action.kind === "github_comment") {
     const title = payload.issue_title ? ": " + payload.issue_title : "";
     return "GitHub " + (payload.repository ?? "") + " #" + String(payload.issue_number ?? "") + title;
@@ -59,6 +65,7 @@ export default function BoardPage() {
   const open = useResource(workItems);
   const closed = useResource(closedWorkItems);
   const activity = useResource(workActivity);
+  const repos = useResource(sandboxRepos);
   const [note, setNote] = useState("");
   const [selected, setSelected] = useState<WorkItemDetail | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -69,6 +76,7 @@ export default function BoardPage() {
   const [kind, setKind] = useState<WorkKind>("followup");
 
   const refresh = useCallback(() => { open.reload(); closed.reload(); activity.reload(); }, [open, closed, activity]);
+  const reloadRepos = repos.reload;
   const act = useCallback(async (key: string, task: () => Promise<WorkItemDetail | null>, done?: string) => {
     setBusy(key); setError(null); setNotice(null);
     try {
@@ -106,8 +114,8 @@ export default function BoardPage() {
         <PageHeading eyebrow="AGENT WORK BOARD" title="Your team's work, waiting on your call."
           action={<Button size="sm" onClick={refresh} loading={open.loading}>Refresh</Button>}>
           A manager agent turns recent activity in your connected apps into proposed items. Accept the ones that matter,
-          let a researcher agent gather the evidence, and a communicator agent draft the replies. Nothing is sent until
-          you approve the exact draft.
+          let a researcher agent gather the evidence, a developer and a tester agent write and test a fix in a sandbox,
+          and a communicator agent draft the replies. Nothing is sent or opened until you approve the exact draft.
         </PageHeading>
 
         <section aria-label="Board controls" className="flex flex-wrap items-end gap-3">
@@ -145,6 +153,8 @@ export default function BoardPage() {
             <Button size="sm" type="submit" loading={busy === "create"}>Add</Button>
           </form>
         </section>
+
+        <SandboxSettings repos={repos.data ?? []} onSaved={reloadRepos} />
 
         {(activity.data?.length ?? 0) > 0 && (
           <details className="text-sm"><summary className="text-muted">New activity for the next triage ({activity.data?.length})</summary>
@@ -194,6 +204,7 @@ export default function BoardPage() {
                 <p className="whitespace-pre-wrap text-sm">{researchSummary(selected)}</p></div>
             )}
             {selected.runs[0]?.error && <p className="text-sm text-danger">Last agent run: {selected.runs[0].error}</p>}
+            <CodeChangePanel item={selected} repos={repos.data ?? []} busy={busy} act={act} />
             {selected.actions.length > 0 && (
               <div><h3 className="text-xs font-semibold uppercase text-muted">Drafts waiting for you</h3>
                 <ul className="mt-1 space-y-2">{selected.actions.map((action) => (
@@ -209,7 +220,9 @@ export default function BoardPage() {
                         onClick={() => void act("send:" + action.id, async () => {
                           await executeWorkflowAction(action);
                           return workItem(selected.id);
-                        }, "Sent. Check the result on the draft.")}>Approve and send</Button>
+                        }, "Done. Check the result on the draft.")}>
+                        {action.kind === "github_pull_request" ? "Approve and open pull request" : "Approve and send"}
+                      </Button>
                     )}
                   </li>
                 ))}</ul>

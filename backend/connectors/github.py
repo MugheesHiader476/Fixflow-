@@ -4,6 +4,7 @@ import json
 import mimetypes
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from urllib.parse import quote
@@ -171,8 +172,8 @@ class GitHubConnector(OAuthConnector):
         )
         return string(result["token"])
 
-    async def write_token(self, repo: dict[str, object]) -> str:
-        """Short-lived token that can comment on issues and pull requests of one repository, minted per action."""
+    async def write_token(self, repo: dict[str, object], *, contents: bool = False) -> str:
+        """Short-lived token for one repository, minted per owner-approved action: comments, or a pull request."""
         if not self.config.github_write_enabled:
             raise ConnectorError("missing_scope", "Enable GitHub comments on the server first")
         installation = await self.get("/repos/" + string(repo["full_name"]) + "/installation", token=self.app_jwt())
@@ -186,7 +187,12 @@ class GitHubConnector(OAuthConnector):
                     token=self.app_jwt(),
                     payload={
                         "repository_ids": [number(repo["id"])],
-                        "permissions": {"metadata": "read", "issues": "write", "pull_requests": "write"},
+                        "permissions": {
+                            "metadata": "read",
+                            "issues": "write",
+                            "pull_requests": "write",
+                            **({"contents": "write"} if contents else {}),
+                        },
                     },
                     headers=self.api_headers(),
                 )
@@ -194,7 +200,10 @@ class GitHubConnector(OAuthConnector):
         except ConnectorError as error:
             if error.code in {"inaccessible", "provider_error"}:
                 raise ConnectorError(
-                    "missing_scope", "Give the GitHub App Issues and Pull requests write permission, then retry"
+                    "missing_scope",
+                    "Give the GitHub App Issues and Pull requests write permission"
+                    + (" and Contents write permission" if contents else "")
+                    + ", then retry",
                 ) from error
             raise
         return string(result["token"])
@@ -213,6 +222,56 @@ class GitHubConnector(OAuthConnector):
         identifier = str(result.get("id", ""))
         if not identifier.isdigit():
             raise ValueError("Invalid GitHub comment identity")
+        return identifier
+
+    async def open_pull_request(
+        self,
+        full_name: str,
+        change: dict[str, object],
+        files: list[dict[str, object]],
+        token: str,
+        before_push: Callable[[], Awaitable[None]],
+    ) -> str:
+        """Commit the files on a new branch from the change's base commit and open a draft pull request."""
+        api = f"{self.api_root}/repos/{full_name}"
+
+        async def post(path: str, payload: dict[str, object]) -> dict[str, object]:
+            return record(
+                await self.http.request(
+                    "POST", api + path, token=token, payload=payload, headers=self.api_headers(), retry=False
+                )
+            )
+
+        tree: list[dict[str, object]] = []
+        for item in files:
+            entry: dict[str, object] = {"path": string(item["path"]), "mode": "100644", "type": "blob"}
+            if item.get("content") is None:
+                entry["sha"] = None
+            else:
+                blob = await post("/git/blobs", {"content": string(item["content"]), "encoding": "utf-8"})
+                entry["sha"] = string(blob["sha"])
+            tree.append(entry)
+        base_sha = string(change["base_sha"])
+        created_tree = await post("/git/trees", {"base_tree": base_sha, "tree": tree})
+        commit = await post(
+            "/git/commits",
+            {"message": string(change["title"]), "tree": string(created_tree["sha"]), "parents": [base_sha]},
+        )
+        await before_push()
+        await post("/git/refs", {"ref": "refs/heads/" + string(change["branch"]), "sha": string(commit["sha"])})
+        pull = await post(
+            "/pulls",
+            {
+                "title": string(change["title"]),
+                "head": string(change["branch"]),
+                "base": string(change["base_branch"]),
+                "body": string(change["body"]),
+                "draft": True,
+            },
+        )
+        identifier = str(pull.get("number", ""))
+        if not identifier.isdigit():
+            raise ValueError("Invalid pull request identity")
         return identifier
 
     async def code_inventory(

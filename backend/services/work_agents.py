@@ -1,4 +1,4 @@
-"""Start board agents: manager triage (on demand or scheduled) and research on one owner-approved item."""
+"""Start board agents: manager triage, research, drafting, and the developer then tester build of one item."""
 
 import asyncio
 import logging
@@ -13,10 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
 from backend.connectors.core import ConnectorError
-from backend.db.models import AgentRun, WorkItem
+from backend.db.models import AgentRun, CodeChange, WorkItem
 from backend.db.session import get_session_factory
 from backend.schemas.agent import RunRequest
-from backend.services import agent, work_board, work_events
+from backend.schemas.sandbox import BuildRequest
+from backend.services import agent, sandbox, work_board, work_events
 from backend.services.access import owner_id
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,130 @@ async def start_research(db: AsyncSession, identifier: UUID) -> tuple[WorkItem, 
     return item, run
 
 
+BUILD_STATUSES = ("ready", "in_review", "blocked")
+
+
+def item_brief(item: WorkItem) -> dict[str, object]:
+    return {
+        "id": str(item.id),
+        "title": item.title,
+        "kind": item.kind,
+        "summary": item.summary,
+        "acceptance_criteria": list(item.acceptance_criteria),
+        "known_sources": [ref.get("title") for ref in item.source_refs][:8],
+    }
+
+
+def change_brief(change: CodeChange) -> dict[str, object]:
+    return {
+        "repository": change.repository,
+        "repository_read_hint": "Read files with read_resource on this GitHub repository's files.",
+        "files_in_change": [entry.get("path") for entry in change.files][:20],
+        "summary": change.summary,
+        "last_test": {key: value for key, value in (change.last_test or {}).items() if key != "output"},
+    }
+
+
+async def start_build(db: AsyncSession, identifier: UUID, payload: BuildRequest) -> tuple[WorkItem, AgentRun]:
+    """Owner-started: a developer writes and tests a change; a tester follows if its tests pass."""
+    if not get_settings().sandbox.enabled:
+        raise HTTPException(503, "Set SANDBOX__RUNNER_TOKEN and start the sandbox runner to enable builds")
+    item = await work_board.owned_item(db, identifier, lock=True)
+    if item.status not in BUILD_STATUSES:
+        raise HTTPException(409, "Accept the work item before building a fix")
+    attempts = await db.scalar(
+        select(func.count())
+        .select_from(AgentRun)
+        .where(AgentRun.work_item_id == item.id, AgentRun.owner_id == item.owner_id, AgentRun.role == "developer")
+    )
+    if (attempts or 0) >= get_settings().sandbox.build_runs_per_item:
+        raise HTTPException(429, "Build limit for this work item reached")
+    change = await sandbox.prepare_change(db, item, payload.account_id, payload.resource_id)
+    findings = [
+        event.get("answer")
+        for event in await work_board.research_findings(db, item)
+        if isinstance(event.get("answer"), str)
+    ]
+    await work_board.system_transition(db, item, "in_progress", "system", {"build": True}, None)
+    briefing: dict[str, object] = {
+        "work_item": item_brief(item),
+        "research_findings": findings[-2:],
+        "code_change": change_brief(change),
+        **({"owner_note": payload.note} if payload.note else {}),
+    }
+    run = await agent.create(
+        db,
+        RunRequest(question="Write and test a code change for this work item: " + item.title),
+        role="developer",
+        work_item_id=item.id,
+        briefing=briefing,
+    )
+    item = await work_board.owned_item(db, identifier, lock=True)
+    await work_board.log(db, item, "system", "assigned", {"role": "developer", "repository": change.repository}, run.id)
+    await db.commit()
+    return item, run
+
+
+async def start_testing(db: AsyncSession, item: WorkItem, change: CodeChange) -> AgentRun:
+    run = await agent.create(
+        db,
+        RunRequest(question="Test the developer's change for this work item: " + item.title),
+        role="tester",
+        work_item_id=item.id,
+        briefing={"work_item": item_brief(item), "code_change": change_brief(change)},
+    )
+    locked = await work_board.owned_item(db, item.id, lock=True)
+    await work_board.log(db, locked, "system", "assigned", {"role": "tester"}, run.id)
+    await db.commit()
+    return run
+
+
+async def hand_off_builds() -> int:
+    """Start a tester after each developer run that finished with passing tests."""
+    latest = (
+        select(func.max(AgentRun.created_at))
+        .where(AgentRun.work_item_id == WorkItem.id)
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
+    async with get_session_factory()() as db:
+        rows = list(
+            await db.execute(
+                select(WorkItem.owner_id, WorkItem.id)
+                .join(AgentRun, AgentRun.work_item_id == WorkItem.id)
+                .where(
+                    WorkItem.status == "in_progress",
+                    AgentRun.role == "developer",
+                    AgentRun.status == "completed",
+                    AgentRun.created_at == latest,
+                )
+                .limit(20)
+            )
+        )
+    started = 0
+    for owner, identifier in rows:
+        async with get_session_factory()() as db:
+            db.info["owner_id"] = owner
+            try:
+                item = await work_board.owned_item(db, identifier, lock=True)
+                change = await db.scalar(select(CodeChange).where(CodeChange.work_item_id == item.id))
+                if item.status != "in_progress" or change is None:
+                    await db.rollback()
+                    continue
+                if change.status != "passed":
+                    await work_board.system_transition(
+                        db, item, "blocked", "system", {"reason": "The developer finished without passing tests"}, None
+                    )
+                    await db.commit()
+                    continue
+                await start_testing(db, item, change)
+                started += 1
+            except (HTTPException, ConnectorError) as error:
+                await db.rollback()
+                logger.info("Tester hand-off skipped (%s)", type(error).__name__)
+    return started
+
+
 async def scheduled_triage_owners(interval: timedelta) -> list[str]:
     """Owners who have used triage before, have no triage running and none within the interval."""
     async with get_session_factory()() as db:
@@ -174,7 +299,13 @@ async def scheduler() -> None:
         try:
             moved = await work_board.reconcile_stopped_runs()
             if moved:
-                logger.info("Updated %s work items whose research run stopped", moved)
+                logger.info("Updated %s work items whose agent run stopped", moved)
+            if get_settings().sandbox.enabled:
+                expired = await sandbox.expire_jobs()
+                if expired:
+                    logger.info("Expired %s sandbox jobs", expired)
+                if await hand_off_builds():
+                    logger.info("Started tester runs")
             config = get_settings().work_board
             owners: list[str] = []
             if config.triage_interval_minutes:

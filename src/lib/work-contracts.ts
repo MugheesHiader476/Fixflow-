@@ -30,7 +30,7 @@ function run(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.role) && RUN_STATUSES.includes(String(value.status))
     && optionalText(value.error) && text(value.created_at);
 }
-const ACTION_KINDS = ["email", "slack_message", "github_comment"];
+const ACTION_KINDS = ["email", "slack_message", "github_comment", "github_pull_request"];
 const ACTION_STATUSES = ["draft", "dispatching", "sent", "blocked", "unknown"];
 function action(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.account_id) && ACTION_KINDS.includes(String(value.kind))
@@ -42,14 +42,33 @@ function activity(value: unknown): boolean {
   return record(value) && text(value.id) && text(value.provider) && text(value.kind) && text(value.title)
     && text(value.occurred_at);
 }
+const CHANGE_STATUSES = ["draft", "testing", "passed", "failed", "opened"];
+const SANDBOX_STATUSES = ["passed", "failed", "error", "timeout"];
+function sandboxRun(value: unknown): boolean {
+  return record(value) && SANDBOX_STATUSES.includes(String(value.status))
+    && (value.exit_code === null || Number.isInteger(value.exit_code)) && text(value.output)
+    && optionalText(value.finished_at);
+}
+function change(value: unknown): boolean {
+  return record(value) && text(value.id) && text(value.repository) && text(value.base_branch) && text(value.base_sha)
+    && text(value.summary) && strings(value.files) && CHANGE_STATUSES.includes(String(value.status))
+    && (value.last_test === null || sandboxRun(value.last_test)) && text(value.updated_at);
+}
+function repo(value: unknown): boolean {
+  return record(value) && text(value.account_id) && text(value.resource_id) && text(value.name)
+    && optionalText(value.setup_command) && optionalText(value.test_command);
+}
 function detail(value: unknown): boolean {
   return item(value) && Array.isArray(value.events) && value.events.every(event)
     && Array.isArray(value.runs) && value.runs.every(run)
-    && (value.actions === undefined || (Array.isArray(value.actions) && value.actions.every(action)));
+    && (value.actions === undefined || (Array.isArray(value.actions) && value.actions.every(action)))
+    && (value.change === undefined || value.change === null || change(value.change));
 }
 
 export function validWorkResponse(path: string, value: unknown): boolean {
   if (path === "/api/work-items/events") return Array.isArray(value) && value.length <= 50 && value.every(activity);
+  if (path === "/api/work-items/repos") return Array.isArray(value) && value.length <= 200 && value.every(repo);
+  if (path.startsWith("/api/work-items/repos/")) return repo(value);
   if (path === "/api/work-items" || path === "/api/work-items/closed") {
     // GET lists items; POST creates one and returns its detail.
     return Array.isArray(value) ? value.length <= 200 && value.every(item) : detail(value);

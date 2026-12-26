@@ -38,6 +38,7 @@ from backend.schemas.agent import (
 from backend.schemas.connectors import Provider, Selection
 from backend.schemas.evidence import EvidenceRequest
 from backend.schemas.pipeline import Contract, digest
+from backend.schemas.sandbox import ProposePatch, RunTests
 from backend.schemas.work import ListWorkItems, ProposeWorkItem
 from backend.services import evidence
 from backend.services.connector_sources import asset_path, discard_unreferenced, register, reusable_file
@@ -132,7 +133,19 @@ OUTBOX_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
         "it. Cite evidence_ids used.",
     ),
 }
-ROLE_TOOL_MODELS = {**BOARD_TOOL_MODELS, **OUTBOX_TOOL_MODELS}
+# Code tools for developer and tester agents. The test command is the owner's, never the model's.
+CODE_TOOL_MODELS: dict[str, tuple[type[BaseModel], str]] = {
+    "propose_patch": (
+        ProposePatch,
+        "Set the full new content of files in this work item's change (null content deletes a file). Later calls "
+        "add or replace files. Read files with read_resource (GitHub path) before changing them.",
+    ),
+    "run_tests": (
+        RunTests,
+        "Run the owner's setup and test commands on the change in the isolated sandbox and wait for the result.",
+    ),
+}
+ROLE_TOOL_MODELS = {**BOARD_TOOL_MODELS, **OUTBOX_TOOL_MODELS, **CODE_TOOL_MODELS}
 
 
 def tool_model(name: str) -> tuple[type[BaseModel], str] | None:

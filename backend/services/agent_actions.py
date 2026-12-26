@@ -3,11 +3,12 @@
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.connectors.core import ConnectorError
-from backend.db.models import AgentAction
+from backend.connectors.core import ConnectorError, string
+from backend.db.models import AgentAction, AgentRun, CodeChange, WorkItem
 from backend.db.session import get_session_factory
 from backend.schemas.agent import ActionView, DraftEmail, DraftGitHubComment, DraftSlackMessage
 from backend.schemas.pipeline import digest
@@ -31,7 +32,8 @@ def view(action: AgentAction) -> ActionView:
 
 
 KINDS: dict[type, str] = {DraftEmail: "email", DraftSlackMessage: "slack_message", DraftGitHubComment: "github_comment"}
-TEXT_FIELD = {"email": "body", "slack_message": "text", "github_comment": "body"}
+TEXT_FIELD = {"email": "body", "slack_message": "text", "github_comment": "body", "github_pull_request": "body"}
+CODE_ROLES = frozenset({"developer", "tester"})
 
 
 def outbound_policy(kind: str, payload: dict[str, object]) -> None:
@@ -154,10 +156,13 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
             return view(action)
         if action.kind == "email" and not ctx.request.email_enabled:
             raise HTTPException(403, "Start a new workflow with explicit email permission")
-        if action.kind != "email" and (automatic or ctx.role != "communicator"):
+        if action.kind == "github_pull_request":
+            if automatic or ctx.role not in CODE_ROLES:
+                raise HTTPException(403, "Pull requests need the owner's approval")
+        elif action.kind != "email" and (automatic or ctx.role != "communicator"):
             raise HTTPException(403, "Slack messages and GitHub comments need the owner's approval")
         if action.status in {"dispatching", "unknown"}:
-            place = {"email": "Gmail", "slack_message": "Slack", "github_comment": "GitHub"}[action.kind]
+            place = {"email": "Gmail", "slack_message": "Slack"}.get(action.kind, "GitHub")
             action.status, action.error = (
                 "unknown",
                 f"Delivery is uncertain; check {place} before preparing any new message",
@@ -183,7 +188,10 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
             await authorize(ctx)
             await (email_dispatch(ctx.owner) if kind == "email" else outbound_dispatch(ctx.owner))
 
-        if kind == "slack_message":
+        if kind == "github_pull_request":
+            files = await pull_request_files(ctx, identifier, payload)
+            message_id = await workspace.open_pull_request(payload, files, before_send=before_send)
+        elif kind == "slack_message":
             message_id = await workspace.post_slack(payload, before_send=before_send)
         elif kind == "github_comment":
             message_id = await workspace.comment_github(payload, before_send=before_send)
@@ -204,6 +212,86 @@ async def execute(ctx: Context, identifier: UUID, expected_hash: str, *, automat
         if action is None:
             raise HTTPException(404, "Action no longer exists")
         action.status, action.provider_message_id, action.error = "sent", message_id, None
+        if kind == "github_pull_request":
+            await db.execute(
+                update(CodeChange).where(CodeChange.id == UUID(string(payload["change_id"]))).values(status="opened")
+            )
         result = view(action)
     await authorize(ctx)
     return result
+
+
+async def pull_request_files(ctx: Context, identifier: UUID, payload: dict[str, object]) -> list[dict[str, object]]:
+    """The exact files the owner approved: the change must still match the approved hash."""
+    async with get_session_factory()() as db:
+        change = await db.scalar(
+            select(CodeChange).where(
+                CodeChange.id == UUID(string(payload["change_id"])), CodeChange.owner_id == ctx.owner
+            )
+        )
+    if change is None or change.files_hash != payload.get("files_hash") or change.status == "opened":
+        raise ConnectorError("processing", "The change was edited or already opened; prepare the pull request again")
+    del identifier
+    return list(change.files)
+
+
+async def prepare_pull_request(db: AsyncSession, item: WorkItem) -> AgentAction:
+    """Owner-requested pull request draft for a change whose latest sandbox run passed."""
+    change = await db.scalar(select(CodeChange).where(CodeChange.work_item_id == item.id).with_for_update())
+    if change is None or change.status != "passed" or not change.base_sha:
+        raise HTTPException(409, "The change needs a passing sandbox test run before a pull request")
+    run = await db.scalar(
+        select(AgentRun)
+        .where(
+            AgentRun.work_item_id == item.id,
+            AgentRun.role.in_(CODE_ROLES),
+            AgentRun.owner_id == item.owner_id,
+            AgentRun.status == "completed",
+        )
+        .order_by(AgentRun.created_at.desc())
+        .limit(1)
+    )
+    if run is None:
+        raise HTTPException(409, "No finished developer or tester run produced this change")
+    slug = "-".join(word for word in "".join(c if c.isalnum() else " " for c in item.title.lower()).split()[:6])
+    report = change.last_test or {}
+    body = (
+        f"{change.summary}\n\nWork item: {item.title}\n\n"
+        f"Sandbox test run: {report.get('status', 'unknown')} (exit code {report.get('exit_code')}).\n\n"
+        "Drafted by FixFlow's developer and tester agents and opened after the owner's approval."
+    )
+    payload: dict[str, object] = {
+        "resource_id": change.resource_id,
+        "repository": change.repository,
+        "base_branch": change.base_branch,
+        "base_sha": change.base_sha,
+        "branch": f"fixflow/{item.id.hex[:8]}-{slug or 'change'}"[:120],
+        "title": item.title[:200],
+        "body": body[:8000],
+        "change_id": str(change.id),
+        "files_hash": change.files_hash,
+        "files": [string(entry["path"]) for entry in change.files],
+    }
+    outbound_policy("github_pull_request", payload)
+    fingerprint = digest(payload)
+    await db.execute(
+        insert(AgentAction)
+        .values(
+            id=uuid4(),
+            owner_id=item.owner_id,
+            run_id=run.id,
+            account_id=change.account_id,
+            kind="github_pull_request",
+            payload=payload,
+            payload_hash=fingerprint,
+            intent_hash=digest({"pull_request": str(change.id), "files_hash": change.files_hash}),
+        )
+        .on_conflict_do_nothing()
+    )
+    action = await db.scalar(
+        select(AgentAction).where(AgentAction.run_id == run.id, AgentAction.payload_hash == fingerprint)
+    )
+    if action is None:
+        raise HTTPException(409, "A pull request draft for this change already exists")
+    await db.commit()
+    return action

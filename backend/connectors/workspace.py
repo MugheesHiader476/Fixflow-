@@ -582,3 +582,30 @@ class NativeWorkspace:
             raise ConnectorError(
                 "delivery_unknown", "GitHub comment receipt was invalid; no automatic resend"
             ) from error
+
+    async def open_pull_request(
+        self,
+        payload: dict[str, object],
+        files: list[dict[str, object]],
+        *,
+        before_send: Callable[[], Awaitable[None]],
+    ) -> str:
+        connector = self.connector
+        if not isinstance(connector, GitHubConnector):
+            raise ConnectorError("unsupported", "Use a connected GitHub account")
+        repo, full_name, _ = await self.github_repository(string(payload["resource_id"]))
+        if full_name != payload.get("repository"):
+            raise ConnectorError("processing", "The repository changed; prepare the pull request again")
+        token = await connector.write_token(repo, contents=True)
+        try:
+            return await connector.open_pull_request(full_name, payload, files, token, before_send)
+        except ConnectorError as error:
+            if error.code in {"reauth_required", "inaccessible", "not_found", "rate_limited", "missing_scope"}:
+                raise
+            raise ConnectorError(
+                "delivery_unknown", "GitHub did not confirm the pull request; check the repository before retrying"
+            ) from error
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorError(
+                "delivery_unknown", "GitHub returned an invalid pull request receipt; check the repository"
+            ) from error
